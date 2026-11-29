@@ -16,15 +16,24 @@ permissions:
 
 jobs:
   test:
-    name: Cargo Test (Ubuntu)
+    name: Format, Clippy & Test Gate (Ubuntu)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Run unit tests
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+          targets: armv5te-unknown-linux-musleabi
+      - name: Run full CI gate before release build
         working-directory: webrtc-cloak-rs
-        run: cargo test --all-targets
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --no-default-features --all-targets -- -D warnings
+          cargo check --target armv5te-unknown-linux-musleabi
+          cargo test --all-targets
+          cargo test --no-default-features --all-targets
 
   build:
     name: Build ${{ matrix.asset }}
@@ -121,7 +130,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: ${{ matrix.target }}
 

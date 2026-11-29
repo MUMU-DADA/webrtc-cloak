@@ -458,6 +458,9 @@ chmod 600 /tmp/webrtc-cloak.psk
 ## 从源码构建与目录结构
 
 ```bash
+./scripts/install-hooks.sh                                        # 可选：安装本地 pre-push 门禁钩子（锁版本 + 跨 OS Linux clippy + armv5te + 脱敏 + 测试）
+./scripts/ci-gate.sh                                              # 手动运行与云端 CI 100% 对齐的本地 7 重门禁
+
 cd webrtc-cloak-rs
 cargo test --all-targets                                          # 89 项协议不变式、单干线 MPLS、A2-Lite PFS、内嵌代理、透传热切与红蓝伪装回归测试
 cargo test --no-default-features --all-targets                    # 62 项精简纯 UDP 封装模式回归测试
@@ -471,7 +474,8 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 ```text
 .
-├── .github/workflows/                     # CI 门禁 (含 32 位 armv5te 检查) + 16 架构 Release 自动发布 + GitHub Pages 部署
+├── .github/workflows/                     # 锁定工具链 CI 门禁 + 16 架构 Release 自动发布 + GitHub Pages 部署
+├── scripts/                               # 本地与云端 100% 对齐的 7 重 pre-push CI 门禁 (ci-gate.sh / install-hooks.sh)
 ├── docs/
 │   ├── stealth-fingerprint-profile.svg    # 1. 双 SSRC 包长分布与抗探测特征图
 │   ├── mbb-zero-loss-rotation.svg         # 2. V4.0 MBB 无感轮换时序折线图
