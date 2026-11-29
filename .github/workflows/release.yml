@@ -32,8 +32,8 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo clippy --no-default-features --all-targets -- -D warnings
           cargo check --target armv5te-unknown-linux-musleabi
-          cargo test --all-targets
-          cargo test --no-default-features --all-targets
+          cargo test --all-targets -- --test-threads=2
+          cargo test --no-default-features --all-targets -- --test-threads=2
 
   build:
     name: Build ${{ matrix.asset }}

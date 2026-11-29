@@ -48,5 +48,5 @@ jobs:
       - name: Run unit & integration tests
         working-directory: webrtc-cloak-rs
         run: |
-          cargo test --all-targets
-          cargo test --no-default-features --all-targets
+          cargo test --all-targets -- --test-threads=2
+          cargo test --no-default-features --all-targets -- --test-threads=2

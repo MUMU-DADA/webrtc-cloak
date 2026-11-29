@@ -1557,13 +1557,15 @@ fn v70_browser_ufrag_stun_scope_video_clock_and_dynamic_rtp_extensions() {
     let mut micro_frames = 0usize;
     let mut cur_frame_pkts = 0usize;
 
+    let sim_t0 = Instant::now();
     for i in 0..300usize {
         let payload = if i % 5 == 0 {
             vec![0x11u8; 64]
         } else {
             vec![0x22u8; 1100]
         };
-        let wn = tx.wrap_into(&payload, &mut wbuf).unwrap();
+        let sim_now = sim_t0 + Duration::from_micros((i as u64) * 350);
+        let wn = tx.wrap_into_at(&payload, &mut wbuf, sim_now).unwrap();
         let b0 = wbuf[0];
         assert!(b0 == 0x90 || b0 == 0xB0);
         if b0 == 0xB0 {

@@ -213,6 +213,7 @@ pub struct SrtpCloakCipher {
     pub(super) video_frame_open: bool,
     pub(super) cur_video_ts: u64,
     pub(super) cur_frame_opened_wall_90k: u64,
+    pub(super) last_video_pkt_wall_90k: u64,
     pub(super) cur_frame_close_age_90k: u64,
     pub(super) cur_frame_has_large: bool,
     pub(super) last_closed_video_ts: u64,
@@ -331,6 +332,7 @@ impl SrtpCloakCipher {
             video_frame_open: false,
             cur_video_ts: 0,
             cur_frame_opened_wall_90k: 0,
+            last_video_pkt_wall_90k: u64::MAX,
             cur_frame_close_age_90k: video_frame_step_90k,
             cur_frame_has_large: false,
             last_closed_video_ts: u64::MAX,
@@ -801,16 +803,21 @@ impl SrtpCloakCipher {
             let is_large_pkt = plaintext.len() >= VIDEO_SMALL_PKT_THRESHOLD;
             let is_tail_pkt =
                 !is_control && (180..VIDEO_TAIL_PKT_MAX_LEN).contains(&plaintext.len());
+            let idle_since_last_pkt_90k = if self.last_video_pkt_wall_90k == u64::MAX {
+                0
+            } else {
+                wall_90k.saturating_sub(self.last_video_pkt_wall_90k)
+            };
+            self.last_video_pkt_wall_90k = wall_90k;
             let (frame_ts, m): (u64, u8) = if !self.video_frame_open {
                 let start_ts = if self.last_closed_video_ts == u64::MAX {
                     wall_90k
                 } else {
                     wall_90k.max(self.last_closed_video_ts.wrapping_add(min_step))
                 };
-                // Sparse small packet after >=28ms quiet gap -> clean single-packet frame (M=1)
-                let sparse_gap = self.last_closed_video_ts == u64::MAX
-                    || wall_90k.saturating_sub(self.cur_frame_opened_wall_90k)
-                        >= VIDEO_SPARSE_GAP_90K;
+                // Sparse small packet after >=28ms true quiet gap -> clean single-packet frame (M=1)
+                let sparse_gap = self.last_closed_video_ts != u64::MAX
+                    && idle_since_last_pkt_90k >= VIDEO_SPARSE_GAP_90K;
                 if !is_large_pkt && sparse_gap {
                     self.last_closed_video_ts = start_ts;
                     self.cur_frame_opened_wall_90k = wall_90k;
@@ -837,7 +844,6 @@ impl SrtpCloakCipher {
                     self.cur_frame_has_large = true;
                 }
                 let next_pkt_count = self.frame_pkt_count.saturating_add(1);
-                let wall_age_90k = wall_90k.saturating_sub(self.cur_frame_opened_wall_90k);
                 let wall_caught_up = wall_90k >= self.cur_video_ts;
                 let slot_elapsed = wall_90k
                     >= self
@@ -847,8 +853,11 @@ impl SrtpCloakCipher {
                     >= self
                         .cur_video_ts
                         .saturating_add(self.cur_frame_close_age_90k + VIDEO_TAIL_CATCH_GRACE_90K);
-                if wall_age_90k >= VIDEO_MAX_FRAME_AGE_90K && wall_caught_up {
-                    // Long idle gap (>66ms): start fresh frame cleanly >= min_step ahead
+                if idle_since_last_pkt_90k >= VIDEO_MAX_FRAME_AGE_90K
+                    && wall_caught_up
+                    && self.frame_pkt_count >= 4
+                {
+                    // Long idle gap (>66ms) after >=4 packets: start fresh frame cleanly >= min_step ahead
                     let start_ts = wall_90k.max(self.cur_video_ts.wrapping_add(min_step));
                     self.cur_frame_opened_wall_90k = wall_90k;
                     if !is_large_pkt {
