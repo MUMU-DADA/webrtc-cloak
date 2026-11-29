@@ -415,9 +415,11 @@ fn run_responder_worker(
                         }
                     }
                 } else {
+                    let mut transient_errs = 0u8;
                     loop {
                         match listen_sock.recv_from(&mut rbuf) {
                             Ok((n, peer)) => {
+                                transient_errs = 0;
                                 if let Some(resp) = handle_responder_packet(
                                     &rbuf[..n],
                                     peer,
@@ -435,6 +437,13 @@ fn run_responder_worker(
                                 }
                             }
                             Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(ref e)
+                                if crate::constants::is_transient_socket_err(e)
+                                    && transient_errs < 64 =>
+                            {
+                                transient_errs += 1;
+                                continue;
+                            }
                             Err(_) => break,
                         }
                     }

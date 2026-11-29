@@ -11,8 +11,9 @@ use crate::protocol::{
     combine_session_key, demux_rfc7983, derive_ice_migration_key, derive_stun_material,
     derive_stun_scope_key, detect_cpu_accel, extract_dtls_server_hello_suite,
     generate_ephemeral_webrtc_cert, make_fresh_stun_txid, new_dtls_instance, parse_stun,
-    parse_stun_with_key, resolve_srtp_suite, validate_dtls_datagram, CipherPref, CipherSuite,
-    DtlsMinVersion, PacketKind, SessionIceParams, SrtpCloakCipher, SrtpFrame,
+    parse_stun_success_dual_key, resolve_srtp_suite, stun_hmac_key, validate_dtls_datagram,
+    CipherPref, CipherSuite, DtlsMinVersion, PacketKind, SessionIceParams, SrtpCloakCipher,
+    SrtpFrame,
 };
 use dimpl::{Dtls, Output as DtlsOutput, ProtocolVersion};
 use std::io::ErrorKind;
@@ -326,19 +327,20 @@ impl LiveReadySession {
         let _ = self.sock.send(&req);
         let mut rbuf = [0u8; PROBE_IO_BUF_LEN];
         let deadline = Duration::from_millis(timeout_ms);
+        let relay_mi = stun_hmac_key(&self.stun_auth_psk);
         while ts.elapsed() < deadline {
             match self.sock.recv(&mut rbuf) {
                 Ok(n) => {
                     let pkt = &rbuf[..n];
                     match demux_rfc7983(pkt) {
                         PacketKind::Stun => {
-                            if let Some(p) =
-                                parse_stun_with_key(pkt, &self.stun_auth_psk, &self.mi_key_mig)
-                            {
-                                if p.authenticated
-                                    && p.msg_type == STUN_BINDING_SUCCESS
-                                    && p.txid == txid
-                                {
+                            if let Some(p) = parse_stun_success_dual_key(
+                                pkt,
+                                &self.stun_auth_psk,
+                                &self.mi_key_mig,
+                                Some(&relay_mi),
+                            ) {
+                                if p.txid == txid {
                                     return Some((
                                         ts.elapsed().as_secs_f64() * 1000.0,
                                         req,
@@ -379,19 +381,20 @@ impl LiveReadySession {
         let _ = self.sock.send(raw_req);
         let mut rbuf = [0u8; PROBE_IO_BUF_LEN];
         let deadline = Duration::from_millis(timeout_ms);
+        let relay_mi = stun_hmac_key(&self.stun_auth_psk);
         while ts.elapsed() < deadline {
             match self.sock.recv(&mut rbuf) {
                 Ok(n) => {
                     let pkt = &rbuf[..n];
                     match demux_rfc7983(pkt) {
                         PacketKind::Stun => {
-                            if let Some(p) =
-                                parse_stun_with_key(pkt, &self.stun_auth_psk, &self.mi_key_mig)
-                            {
-                                if p.authenticated
-                                    && p.msg_type == STUN_BINDING_SUCCESS
-                                    && p.txid == expected_txid
-                                {
+                            if let Some(p) = parse_stun_success_dual_key(
+                                pkt,
+                                &self.stun_auth_psk,
+                                &self.mi_key_mig,
+                                Some(&relay_mi),
+                            ) {
+                                if p.txid == expected_txid {
                                     return Some((
                                         ts.elapsed().as_secs_f64() * 1000.0,
                                         pkt.to_vec(),

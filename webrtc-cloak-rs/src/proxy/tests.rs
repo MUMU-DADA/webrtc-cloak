@@ -6,8 +6,12 @@ use super::proto::{
     AclConfig, AclRule, TargetAddr, UdpFragReassembler,
 };
 use super::quic_crypto::{
-    build_endpoint_config, build_quic_client_config, build_quic_server_config,
-    build_transport_config, compute_inner_quic_mtu, DEFAULT_PROXY_INNER_MTU,
+    build_a2lite_quic_client_config, build_a2lite_quic_server_config, build_endpoint_config,
+    build_endpoint_config_for_a2lite, build_quic_client_config, build_quic_server_config,
+    build_transport_config, build_transport_config_with_windows, compute_inner_quic_mtu,
+    compute_proxy_quic_windows, A2LiteConfig, A2LiteContext, DEFAULT_CONN_RECV_WINDOW,
+    DEFAULT_CONN_SEND_WINDOW, DEFAULT_PROXY_INNER_MTU, DEFAULT_STREAM_RECV_WINDOW,
+    MAX_SAFE_STREAM_RECV_WINDOW,
 };
 use super::{
     run_proxy_client, run_proxy_client_reverse, run_proxy_server, run_proxy_server_reverse,
@@ -19,7 +23,7 @@ use crate::relay::{run_relay, RelayConfig, RelayUpstreamConfig};
 use crate::server::ServerConfig;
 use crate::telemetry::TelemetryConfig;
 use bytes::{Bytes, BytesMut};
-use quinn_proto::congestion::Controller;
+use quinn_proto::congestion::{Controller, ControllerFactory};
 use quinn_proto::{DatagramEvent, Dir, Endpoint, Event};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -265,7 +269,7 @@ fn test_proxy_inner_mtu_camouflage_default_and_override_clamping() {
     assert_eq!(compute_inner_quic_mtu(1488, 28, Some(1380)), 1380);
     assert_eq!(compute_inner_quic_mtu(1488, 28, Some(1500)), 1414);
     assert_eq!(compute_inner_quic_mtu(1488, 48, Some(1500)), 1394);
-    assert_eq!(compute_inner_quic_mtu(1488, 28, Some(900)), 1200);
+    assert_eq!(compute_inner_quic_mtu(1488, 28, Some(900)), 1080);
 }
 
 #[test]
@@ -507,6 +511,7 @@ fn test_proxy_e2e_socks5_tcp_udp_forward_and_acl() {
                 outbound_ipv4_only: true,
             },
             proxy_mtu: None,
+            high_bdp: false,
         })
         .unwrap();
     });
@@ -549,6 +554,7 @@ fn test_proxy_e2e_socks5_tcp_udp_forward_and_acl() {
             up_bps: 200_000_000,
             down_bps: 420_000_000,
             proxy_mtu: None,
+            high_bdp: false,
             hot_config_path: None,
             reload_trigger: None,
             hot_switch_timeout_secs: 0,
@@ -720,6 +726,7 @@ fn test_proxy_e2e_over_relay_cloak_with_8pct_loss() {
                 outbound_ipv4_only: true,
             },
             proxy_mtu: None,
+            high_bdp: false,
         })
         .unwrap();
     });
@@ -817,6 +824,7 @@ fn test_proxy_e2e_over_relay_cloak_with_8pct_loss() {
             up_bps: 100_000_000,
             down_bps: 300_000_000,
             proxy_mtu: None,
+            high_bdp: false,
             hot_config_path: None,
             reload_trigger: None,
             hot_switch_timeout_secs: 0,
@@ -885,6 +893,7 @@ fn test_proxy_e2e_concurrent_4_streams_and_outer_mbb() {
                 outbound_ipv4_only: true,
             },
             proxy_mtu: None,
+            high_bdp: false,
         })
         .unwrap();
     });
@@ -926,6 +935,7 @@ fn test_proxy_e2e_concurrent_4_streams_and_outer_mbb() {
             up_bps: 1_000_000_000,
             down_bps: 1_000_000_000,
             proxy_mtu: None,
+            high_bdp: false,
             hot_config_path: None,
             reload_trigger: None,
             hot_switch_timeout_secs: 0,
@@ -1011,6 +1021,7 @@ fn test_proxy_reverse_direct_e2e_socks5_udp_forward_mbb_and_reconnect() {
             up_bps: 500_000_000,
             down_bps: 500_000_000,
             proxy_mtu: None,
+            high_bdp: false,
         })
         .unwrap();
     });
@@ -1058,6 +1069,7 @@ fn test_proxy_reverse_direct_e2e_socks5_udp_forward_mbb_and_reconnect() {
                     outbound_ipv4_only: true,
                 },
                 proxy_mtu: None,
+                high_bdp: false,
             })
             .unwrap();
         })
@@ -1267,6 +1279,7 @@ fn test_proxy_reverse_3hop_nat_to_nat_via_relay_reverse() {
                 outbound_ipv4_only: true,
             },
             proxy_mtu: None,
+            high_bdp: false,
         })
         .unwrap();
     });
@@ -1310,6 +1323,7 @@ fn test_proxy_reverse_3hop_nat_to_nat_via_relay_reverse() {
             up_bps: 500_000_000,
             down_bps: 500_000_000,
             proxy_mtu: None,
+            high_bdp: false,
             hot_config_path: None,
             reload_trigger: None,
             hot_switch_timeout_secs: 0,
@@ -1429,6 +1443,7 @@ fn test_proxy_v70_idle_timeout_survival_and_server_restart_quic_reset() {
                     outbound_ipv4_only: true,
                 },
                 proxy_mtu: None,
+                high_bdp: false,
             })
             .unwrap();
         })
@@ -1469,6 +1484,7 @@ fn test_proxy_v70_idle_timeout_survival_and_server_restart_quic_reset() {
             up_bps: 100_000_000,
             down_bps: 300_000_000,
             proxy_mtu: None,
+            high_bdp: false,
             hot_config_path: None,
             reload_trigger: None,
             hot_switch_timeout_secs: 0,
@@ -1606,6 +1622,7 @@ fn test_proxy_client_hot_switch_mbb_zero_drop_and_rollback() {
                         outbound_ipv4_only: true,
                     },
                     proxy_mtu: None,
+                    high_bdp: false,
                 })
                 .unwrap();
             })
@@ -1651,6 +1668,7 @@ fn test_proxy_client_hot_switch_mbb_zero_drop_and_rollback() {
                 up_bps: 100_000_000,
                 down_bps: 300_000_000,
                 proxy_mtu: None,
+                high_bdp: false,
                 hot_config_path: Some(hf),
                 reload_trigger: Some(trig),
                 hot_switch_timeout_secs: 2,
@@ -1674,11 +1692,11 @@ fn test_proxy_client_hot_switch_mbb_zero_drop_and_rollback() {
     let (_s_deny, rep_deny) = socks5_connect(socks_addr, &TargetAddr::from_socket_addr(echo2_addr));
     assert_eq!(rep_deny, 0x02, "Exit 1 must deny echo2 before hot-switch");
 
-    // 2) Trigger Make-Before-Break hot-switch from Exit 1 -> Exit 2 (different port + different PSK + new bandwidth)
+    // 2) Trigger Make-Before-Break hot-switch from Exit 1 -> Exit 2 (different port + different PSK + new bandwidth + high_bdp=true)
     std::fs::write(
         &hot_file,
         format!(
-            "server_host=127.0.0.1\nserver_port={}\npsk={}\nup=150Mbps\ndown=450Mbps\n",
+            "server_host=127.0.0.1\nserver_port={}\npsk={}\nup=150Mbps\ndown=450Mbps\nproxy_high_bdp=true\n",
             srv2_addr.port(),
             String::from_utf8_lossy(&psk2)
         ),
@@ -1740,4 +1758,1731 @@ fn test_proxy_client_hot_switch_mbb_zero_drop_and_rollback() {
     srv1_h.join().unwrap();
     srv2_h.join().unwrap();
     let _ = std::fs::remove_file(&hot_file);
+}
+
+#[test]
+fn test_proxy_high_bdp_windows_brutal_and_e2e_readahead() {
+    // 1) Default mode keeps lightweight router-friendly windows
+    let w_def = compute_proxy_quic_windows(false, 500_000_000);
+    assert_eq!(w_def.stream_recv_window, DEFAULT_STREAM_RECV_WINDOW);
+    assert_eq!(w_def.conn_send_window, DEFAULT_CONN_SEND_WINDOW);
+    assert_eq!(w_def.conn_recv_window, DEFAULT_CONN_RECV_WINDOW);
+
+    // 2) High-BDP opt-in scales connection windows for multi-stream BDP while capping per-stream
+    //    window to MAX_SAFE_STREAM_RECV_WINDOW (6 MiB) to keep high single-stream throughput & safety.
+    let mib = 1024 * 1024;
+    let w_100 = compute_proxy_quic_windows(true, 100_000_000);
+    assert_eq!(w_100.stream_recv_window, 3 * mib as u32);
+    assert_eq!(w_100.conn_send_window, 48 * mib);
+    assert_eq!(w_100.conn_recv_window, 64 * mib as u32);
+
+    let w_500 = compute_proxy_quic_windows(true, 500_000_000);
+    assert_eq!(w_500.stream_recv_window, MAX_SAFE_STREAM_RECV_WINDOW);
+    assert_eq!(w_500.conn_send_window, 48 * mib);
+    assert_eq!(w_500.conn_recv_window, 64 * mib as u32);
+
+    // 3) High-BDP Brutal gives 1.12x CWND headroom over default 1.00x
+    let now = Instant::now();
+    let c_def = Arc::new(BrutalConfig::new(50_000_000)).build(now, 1200);
+    let c_hi = Arc::new(BrutalConfig::new(50_000_000).with_high_bdp(true)).build(now, 1200);
+    let ratio = c_hi.window() as f64 / c_def.window() as f64;
+    assert!(
+        (1.10..=1.14).contains(&ratio),
+        "expected ~1.12x high-BDP CWND gain, got {:.3}",
+        ratio
+    );
+
+    // 4) Full E2E with high_bdp=true on both client & server (exercises 64KiB userspace read-ahead
+    //    sliced on video-frame boundaries across 4 concurrent multi-MiB streams)
+    let (tcp_echo_addr, stop_tcp_echo) = spawn_tcp_echo_server();
+    let server_addr: SocketAddr = format!("127.0.0.1:{}", free_udp_port()).parse().unwrap();
+    let socks_addr: SocketAddr = format!("127.0.0.1:{}", free_tcp_port()).parse().unwrap();
+    let psk = b"proxy-high-bdp-e2e-psk".to_vec();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let s_stop = Arc::clone(&stop);
+    let s_psk = psk.clone();
+    let srv_h = thread::spawn(move || {
+        run_proxy_server(ProxyServerConfig {
+            server: ServerConfig {
+                listen_addr: server_addr,
+                backend_addr: server_addr,
+                psk: s_psk,
+                stun_scope: None,
+                cipher_pref: CipherPref::Auto,
+                dtls_required: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                workers: 1,
+                max_sessions: 32,
+                wan_mtu: 1488,
+                udp_batch: 32,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                wire_audit_file: None,
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(s_stop),
+            },
+            max_up_bps: 500_000_000,
+            max_down_bps: 500_000_000,
+            acl: AclConfig {
+                allow: vec![
+                    AclRule::parse(&format!("127.0.0.1/32:{}", tcp_echo_addr.port())).unwrap(),
+                ],
+                deny: Vec::new(),
+                reject_private: true,
+                outbound_ipv4_only: true,
+            },
+            proxy_mtu: None,
+            high_bdp: true,
+        })
+        .unwrap();
+    });
+
+    thread::sleep(Duration::from_millis(80));
+
+    let c_stop = Arc::clone(&stop);
+    let cli_h = thread::spawn(move || {
+        run_proxy_client(ProxyClientConfig {
+            client: ClientConfig {
+                listen_addr: socks_addr,
+                server_addr,
+                psk,
+                stun_scope: None,
+                cipher_pref: CipherPref::Auto,
+                dtls_decoy: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                rotate_interval_secs: 0,
+                rotate_max_bytes: 0,
+                rotate_cooldown_secs: 60,
+                workers: 1,
+                max_sessions: 32,
+                wan_mtu: 1488,
+                udp_batch: 32,
+                retry_ms: 150,
+                max_retries: 8,
+                keepalive_secs: 5,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                lane_hunt: LaneHuntConfig::default(),
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(c_stop),
+            },
+            socks_listen: Some(socks_addr),
+            tcp_forwards: Vec::new(),
+            up_bps: 200_000_000,
+            down_bps: 500_000_000,
+            proxy_mtu: None,
+            high_bdp: true,
+            hot_config_path: None,
+            reload_trigger: None,
+            hot_switch_timeout_secs: 0,
+        })
+        .unwrap();
+    });
+
+    wait_tcp_ready(socks_addr);
+
+    let mut workers = Vec::new();
+    for idx in 0..4u8 {
+        workers.push(thread::spawn(move || {
+            // Non-64KiB-multiple payload (1.5 MiB + 137 bytes) exercises tail & cache boundary handling
+            let data: Vec<u8> = (0usize..(1536 * 1024 + 137))
+                .map(|i| ((i.wrapping_mul(37) + idx as usize * 11) % 251) as u8)
+                .collect();
+            let (s, rep) = socks5_connect(socks_addr, &TargetAddr::from_socket_addr(tcp_echo_addr));
+            assert_eq!(rep, 0x00);
+            assert_tcp_echo_payload(s, &data);
+        }));
+    }
+    for w in workers {
+        w.join().unwrap();
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    stop_tcp_echo.store(true, Ordering::Relaxed);
+    cli_h.join().unwrap();
+    srv_h.join().unwrap();
+}
+
+/// 回归压测：验证单条内层 QUIC 连接在经历 >1200 次异常断流/ACL 拒连/提前 RESET/对端秒断后，
+/// 服务端与客户端双向流 `1024` 并发配额（`MAX_STREAMS`）零泄漏，后续新建 TCP 仍秒通！
+#[test]
+fn test_proxy_quic_bidi_stream_quota_no_leak_over_1200_aborts_and_acl_denials() {
+    let psk = b"proxy-quic-stream-quota-no-leak-psk".to_vec();
+    let (tcp_echo_addr, stop_tcp_echo) = spawn_tcp_echo_server();
+    let (blocked_addr, stop_blocked) = spawn_tcp_echo_server();
+
+    // 额外起一个接受后立刻硬关闭（模拟远端秒断/写入异常）的 TCP 目标
+    let rst_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rst_addr = rst_listener.local_addr().unwrap();
+    rst_listener.set_nonblocking(true).unwrap();
+    let stop_rst = Arc::new(AtomicBool::new(false));
+    let stop_rst_bg = Arc::clone(&stop_rst);
+    let rst_h = thread::spawn(move || {
+        while !stop_rst_bg.load(Ordering::Relaxed) {
+            match rst_listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+                    let mut b = [0u8; 16];
+                    let _ = s.read(&mut b);
+                    drop(s);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let server_addr: SocketAddr = format!("127.0.0.1:{}", free_udp_port()).parse().unwrap();
+    let socks_addr: SocketAddr = format!("127.0.0.1:{}", free_tcp_port()).parse().unwrap();
+    let fwd_addr: SocketAddr = format!("127.0.0.1:{}", free_tcp_port()).parse().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let s_stop = Arc::clone(&stop);
+    let s_psk = psk.clone();
+    let srv_h = thread::spawn(move || {
+        run_proxy_server(ProxyServerConfig {
+            server: ServerConfig {
+                listen_addr: server_addr,
+                backend_addr: server_addr,
+                psk: s_psk,
+                stun_scope: None,
+                cipher_pref: CipherPref::Auto,
+                dtls_required: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                workers: 1,
+                max_sessions: 32,
+                wan_mtu: 1488,
+                udp_batch: 0,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                wire_audit_file: None,
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(s_stop),
+            },
+            max_up_bps: 300_000_000,
+            max_down_bps: 300_000_000,
+            acl: AclConfig {
+                allow: vec![
+                    AclRule::parse(&format!("127.0.0.1/32:{}", tcp_echo_addr.port())).unwrap(),
+                    AclRule::parse(&format!("127.0.0.1/32:{}", rst_addr.port())).unwrap(),
+                ],
+                deny: vec![
+                    AclRule::parse(&format!("127.0.0.1/32:{}", blocked_addr.port())).unwrap(),
+                ],
+                reject_private: true,
+                outbound_ipv4_only: true,
+            },
+            proxy_mtu: None,
+            high_bdp: false,
+        })
+        .unwrap();
+    });
+
+    let c_stop = Arc::clone(&stop);
+    let c_psk = psk.clone();
+    let cli_h = thread::spawn(move || {
+        run_proxy_client(ProxyClientConfig {
+            client: ClientConfig {
+                listen_addr: socks_addr,
+                server_addr,
+                psk: c_psk,
+                stun_scope: None,
+                cipher_pref: CipherPref::Auto,
+                dtls_decoy: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                rotate_interval_secs: 0,
+                rotate_max_bytes: 0,
+                rotate_cooldown_secs: 60,
+                workers: 1,
+                max_sessions: 32,
+                wan_mtu: 1488,
+                udp_batch: 0,
+                retry_ms: 100,
+                max_retries: 8,
+                keepalive_secs: 5,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                lane_hunt: LaneHuntConfig::default(),
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(c_stop),
+            },
+            socks_listen: Some(socks_addr),
+            tcp_forwards: vec![
+                parse_tcp_forward_rule(&format!("{}={}", fwd_addr, tcp_echo_addr)).unwrap(),
+            ],
+            up_bps: 300_000_000,
+            down_bps: 300_000_000,
+            proxy_mtu: None,
+            high_bdp: false,
+            hot_config_path: None,
+            reload_trigger: None,
+            hot_switch_timeout_secs: 0,
+        })
+        .unwrap();
+    });
+
+    wait_tcp_ready(socks_addr);
+
+    // 1) 520 次 ACL 秒拒（复现客户端高频撞拒触发 STOP_SENDING + FlushAndClose 流配额泄漏）
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        workers.push(thread::spawn(move || {
+            for _ in 0..130 {
+                let (_s, rep) =
+                    socks5_connect(socks_addr, &TargetAddr::from_socket_addr(blocked_addr));
+                assert_eq!(
+                    rep, 0x02,
+                    "blocked target must return SOCKS5 ACL denied (0x02)"
+                );
+            }
+        }));
+    }
+    for w in workers.drain(..) {
+        w.join().unwrap();
+    }
+
+    // 2) 440 次客户端发数据后不等回包立刻硬断（触发服务端 ReadError::Reset / StreamEvent::Stopped）
+    for _ in 0..4 {
+        workers.push(thread::spawn(move || {
+            for _ in 0..110 {
+                let (mut s, rep) =
+                    socks5_connect(socks_addr, &TargetAddr::from_socket_addr(tcp_echo_addr));
+                assert_eq!(
+                    rep, 0x00,
+                    "allowed echo connect must succeed before abrupt abort"
+                );
+                let _ = s.write_all(&[0xABu8; 4096]);
+                drop(s);
+            }
+        }));
+    }
+    for w in workers.drain(..) {
+        w.join().unwrap();
+    }
+
+    // 3) 260 次远端出站 TCP 接受后立刻断开（触发服务端出站读写错误/早 EOF）
+    for _ in 0..4 {
+        workers.push(thread::spawn(move || {
+            for _ in 0..65 {
+                let (mut s, rep) =
+                    socks5_connect(socks_addr, &TargetAddr::from_socket_addr(rst_addr));
+                if rep == 0x00 {
+                    let _ = s.write_all(b"boom-disconnect");
+                    let mut tmp = [0u8; 16];
+                    let _ = s.read(&mut tmp);
+                }
+            }
+        }));
+    }
+    for w in workers.drain(..) {
+        w.join().unwrap();
+    }
+
+    // 4) 140 次正常双向干净 EOF 收发（累计 1,360 条双向流 >> 1024 上限）
+    for _ in 0..4 {
+        workers.push(thread::spawn(move || {
+            for _ in 0..35 {
+                let (s, rep) =
+                    socks5_connect(socks_addr, &TargetAddr::from_socket_addr(tcp_echo_addr));
+                assert_eq!(rep, 0x00);
+                assert_tcp_echo_payload(s, b"clean-bidi-eof-ok-1234567890");
+            }
+        }));
+    }
+    for w in workers.drain(..) {
+        w.join().unwrap();
+    }
+
+    // 5) 最终验收：单连接累计 >1360 条异常/正常流后，新 SOCKS5 与 --tcp-forward 均须立刻畅通
+    let (s_final, rep_final) =
+        socks5_connect(socks_addr, &TargetAddr::from_socket_addr(tcp_echo_addr));
+    assert_eq!(
+        rep_final, 0x00,
+        "new SOCKS5 TCP dial MUST succeed after >1200 aborted/ACL-denied streams!"
+    );
+    assert_tcp_echo_payload(s_final, &vec![0x7Eu8; 128 * 1024]);
+
+    let fwd_s = TcpStream::connect(fwd_addr).unwrap();
+    fwd_s
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    assert_tcp_echo_payload(fwd_s, b"tcp-forward-alive-after-1360-streams");
+
+    stop.store(true, Ordering::Relaxed);
+    stop_tcp_echo.store(true, Ordering::Relaxed);
+    stop_blocked.store(true, Ordering::Relaxed);
+    stop_rst.store(true, Ordering::Relaxed);
+    cli_h.join().unwrap();
+    srv_h.join().unwrap();
+    rst_h.join().unwrap();
+}
+
+/// 回归压测：模拟 170ms RTT + 25% 跨境高随机丢包下的 400 Mbps Brutal 高 BDP 单流下载（12 MiB），
+/// 验证受 `MAX_SAFE_STREAM_RECV_WINDOW` 约束后，绝不触发 `quinn-proto` `"too many gaps in stream buffer"`！
+#[test]
+fn test_high_bdp_single_stream_survives_25pct_loss_without_too_many_gaps() {
+    use std::collections::VecDeque;
+
+    let start = Instant::now();
+    let mtu = DEFAULT_PROXY_INNER_MTU;
+    let windows = compute_proxy_quic_windows(true, 400_000_000);
+    assert_eq!(windows.stream_recv_window, MAX_SAFE_STREAM_RECV_WINDOW);
+
+    let c_brutal = Arc::new(BrutalConfig::new(50_000_000).with_high_bdp(true));
+    let s_brutal = Arc::new(BrutalConfig::new(50_000_000).with_high_bdp(true));
+    let c_transport = build_transport_config_with_windows(mtu, c_brutal, 0, None, windows);
+    let s_transport = build_transport_config_with_windows(mtu, s_brutal, 0, None, windows);
+
+    let mut c_ep = Endpoint::new(Arc::new(build_endpoint_config(mtu)), None, true, None);
+    let mut s_ep = Endpoint::new(
+        Arc::new(build_endpoint_config(mtu)),
+        Some(build_quic_server_config(s_transport)),
+        true,
+        None,
+    );
+    let c_addr: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+    let s_addr: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+
+    let (c_handle, mut c_conn) = c_ep
+        .connect(
+            start,
+            build_quic_client_config(c_transport),
+            s_addr,
+            "loss-test",
+        )
+        .unwrap();
+    let mut s_handle_opt = None;
+    let mut s_conn_opt = None;
+
+    // 模拟 85ms 单程（170ms RTT）FIFO 队列 + 下行 25% 随机丢包（xorshift64 确定性种子）
+    let one_way = Duration::from_millis(85);
+    let mut c2s: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+    let mut s2c: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_rand = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let mut tx_buf = Vec::new();
+    let mut resp_buf = Vec::new();
+    let mut c_connected = false;
+    let mut s_connected = false;
+    let mut stream_id = None;
+    let payload: Vec<u8> = (0usize..(12 * 1024 * 1024))
+        .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8)
+        .collect();
+    let expected_hash = Sha256::digest(&payload);
+    let mut sent = 0usize;
+    let mut rx_hash = Sha256::new();
+    let mut recvd = 0usize;
+    let mut dropped_dl = 0u64;
+    let mut total_dl = 0u64;
+
+    for step in 0..8000u64 {
+        let now = start + Duration::from_millis(step * 2);
+
+        // Client timers & transmits
+        if let Some(tm) = c_conn.poll_timeout() {
+            if now >= tm {
+                c_conn.handle_timeout(now);
+            }
+        }
+        while let Some(ev) = c_conn.poll_endpoint_events() {
+            if let Some(cev) = c_ep.handle_event(c_handle, ev) {
+                c_conn.handle_event(cev);
+            }
+        }
+        loop {
+            tx_buf.clear();
+            let Some(tr) = c_conn.poll_transmit(now, 1, &mut tx_buf) else {
+                break;
+            };
+            c2s.push_back((now + one_way, tx_buf[..tr.size].to_vec()));
+        }
+
+        // Deliver c2s packets to server
+        while c2s.front().is_some_and(|(at, _)| *at <= now) {
+            let (_, pkt) = c2s.pop_front().unwrap();
+            resp_buf.clear();
+            match s_ep.handle(
+                now,
+                c_addr,
+                None,
+                None,
+                BytesMut::from(&pkt[..]),
+                &mut resp_buf,
+            ) {
+                Some(DatagramEvent::NewConnection(inc)) => {
+                    resp_buf.clear();
+                    let (sh, sc) = s_ep.accept(inc, now, &mut resp_buf, None).unwrap();
+                    s_handle_opt = Some(sh);
+                    s_conn_opt = Some(sc);
+                }
+                Some(DatagramEvent::ConnectionEvent(_, cev)) => {
+                    if let Some(ref mut sc) = s_conn_opt {
+                        sc.handle_event(cev);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Server writes 12 MiB downlink on the accepted bidi stream
+        if let (Some(sh), Some(ref mut sc)) = (s_handle_opt, s_conn_opt.as_mut()) {
+            if let Some(tm) = sc.poll_timeout() {
+                if now >= tm {
+                    sc.handle_timeout(now);
+                }
+            }
+            while let Some(ev) = sc.poll_endpoint_events() {
+                if let Some(cev) = s_ep.handle_event(sh, ev) {
+                    sc.handle_event(cev);
+                }
+            }
+            while let Some(ev) = sc.poll() {
+                match ev {
+                    Event::Connected => s_connected = true,
+                    Event::ConnectionLost { reason } => {
+                        panic!("server lost under 25% loss: {:?}", reason)
+                    }
+                    _ => {}
+                }
+            }
+            while let Some(sid) = sc.streams().accept(Dir::Bi) {
+                stream_id = Some(sid);
+            }
+            if let Some(sid) = stream_id {
+                while sent < payload.len() {
+                    let end = (sent + 64 * 1024).min(payload.len());
+                    match sc.send_stream(sid).write(&payload[sent..end]) {
+                        Ok(n) if n > 0 => {
+                            sent += n;
+                            if sent == payload.len() {
+                                let _ = sc.send_stream(sid).finish();
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            loop {
+                tx_buf.clear();
+                let Some(tr) = sc.poll_transmit(now, 1, &mut tx_buf) else {
+                    break;
+                };
+                // 握手完成后，下行随机丢弃 25% 报文（模拟跨境晚高峰重度丢包）
+                if c_connected && s_connected {
+                    total_dl += 1;
+                    if next_rand() % 4 == 0 {
+                        dropped_dl += 1;
+                        continue;
+                    }
+                }
+                s2c.push_back((now + one_way, tx_buf[..tr.size].to_vec()));
+            }
+        }
+
+        // Deliver s2c packets to client
+        while s2c.front().is_some_and(|(at, _)| *at <= now) {
+            let (_, pkt) = s2c.pop_front().unwrap();
+            resp_buf.clear();
+            if let Some(DatagramEvent::ConnectionEvent(_, cev)) = c_ep.handle(
+                now,
+                s_addr,
+                None,
+                None,
+                BytesMut::from(&pkt[..]),
+                &mut resp_buf,
+            ) {
+                c_conn.handle_event(cev);
+            }
+        }
+
+        while let Some(ev) = c_conn.poll() {
+            match ev {
+                Event::Connected => {
+                    c_connected = true;
+                    let sid = c_conn.streams().open(Dir::Bi).unwrap();
+                    let _ = c_conn.send_stream(sid).write(b"GET");
+                    stream_id = Some(sid);
+                }
+                Event::ConnectionLost { reason } => {
+                    panic!(
+                        "client MUST NOT hit too-many-gaps or disconnect under 25% loss (recvd={}/{}): {:?}",
+                        recvd,
+                        payload.len(),
+                        reason
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(sid) = stream_id {
+            if let Ok(mut chunks) = c_conn.recv_stream(sid).read(true) {
+                while let Ok(Some(ch)) = chunks.next(64 * 1024) {
+                    rx_hash.update(&ch.bytes);
+                    recvd += ch.bytes.len();
+                }
+                let _ = chunks.finalize();
+            }
+        }
+
+        if recvd == payload.len() {
+            break;
+        }
+    }
+
+    assert_eq!(
+        recvd,
+        payload.len(),
+        "12 MiB transfer must finish under 25% loss"
+    );
+    assert_eq!(
+        rx_hash.finalize(),
+        expected_hash,
+        "payload SHA-256 mismatch"
+    );
+    assert!(
+        dropped_dl > 2000 && total_dl > 8000,
+        "loss injector must actually drop >2000 packets (dropped={}, total={})",
+        dropped_dl,
+        total_dl
+    );
+}
+
+/// 回归验证：A2-Lite 确定性 Stateless Reset 密钥在出口端重启后，客户端首包即可触发合法 RFC 9000 Reset，
+/// 1-RTT 摆脱半开僵死（即便 `idle_timeout = 0` 且中间经由无状态 Plain MPLS）。
+#[test]
+fn test_a2lite_deterministic_stateless_reset_recovers_after_server_restart() {
+    let start = Instant::now();
+    let mtu = DEFAULT_PROXY_INNER_MTU;
+    let (cli_sk, cli_pk) = crate::control::crypto::generate_p256_keypair();
+    let (srv_sk, srv_pk) = crate::control::crypto::generate_p256_keypair();
+    let ctx = A2LiteContext {
+        intent_id: "main".to_string(),
+        circuit_id: 101,
+        ingress_id: "ingress-a".to_string(),
+        exit_id: "exit-b".to_string(),
+        epoch: 1,
+    };
+    let c_a2 = A2LiteConfig::with_auto_cipher(
+        b"stateless-reset-test-psk".to_vec(),
+        ctx.clone(),
+        Some(cli_sk),
+        Some(srv_pk),
+    );
+    let s_a2 = A2LiteConfig::with_auto_cipher(
+        b"stateless-reset-test-psk".to_vec(),
+        ctx,
+        Some(srv_sk),
+        Some(cli_pk),
+    );
+
+    let c_transport = build_transport_config(mtu, Arc::new(BrutalConfig::new(50_000_000)), 0, None);
+    let s_transport = build_transport_config(mtu, Arc::new(BrutalConfig::new(50_000_000)), 0, None);
+
+    let mut c_ep = Endpoint::new(
+        Arc::new(build_endpoint_config_for_a2lite(mtu, Some(&c_a2))),
+        None,
+        true,
+        None,
+    );
+    let mut s_ep = Endpoint::new(
+        Arc::new(build_endpoint_config_for_a2lite(mtu, Some(&s_a2))),
+        Some(build_a2lite_quic_server_config(
+            s_transport.clone(),
+            s_a2.clone(),
+        )),
+        true,
+        None,
+    );
+
+    let c_addr: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+    let s_addr: SocketAddr = "127.0.0.1:42002".parse().unwrap();
+    let (c_handle, mut c_conn) = c_ep
+        .connect(
+            start,
+            build_a2lite_quic_client_config(c_transport, c_a2),
+            s_addr,
+            "a2-reset",
+        )
+        .unwrap();
+    let mut s_conn_opt = None;
+    let mut s_handle_opt = None;
+    let mut c_connected = false;
+    let mut s_connected = false;
+    let mut tx_buf = Vec::new();
+    let mut resp_buf = Vec::new();
+
+    for step in 0..40 {
+        let t = start + Duration::from_millis(step * 5);
+        loop {
+            tx_buf.clear();
+            let Some(tr) = c_conn.poll_transmit(t, 1, &mut tx_buf) else {
+                break;
+            };
+            resp_buf.clear();
+            match s_ep.handle(
+                t,
+                c_addr,
+                None,
+                None,
+                BytesMut::from(&tx_buf[..tr.size]),
+                &mut resp_buf,
+            ) {
+                Some(DatagramEvent::NewConnection(inc)) => {
+                    resp_buf.clear();
+                    let (sh, sc) = s_ep.accept(inc, t, &mut resp_buf, None).unwrap();
+                    s_handle_opt = Some(sh);
+                    s_conn_opt = Some(sc);
+                }
+                Some(DatagramEvent::ConnectionEvent(_, cev)) => {
+                    if let Some(ref mut sc) = s_conn_opt {
+                        sc.handle_event(cev);
+                    }
+                }
+                _ => {}
+            }
+        }
+        while let Some(ev) = c_conn.poll_endpoint_events() {
+            if let Some(cev) = c_ep.handle_event(c_handle, ev) {
+                c_conn.handle_event(cev);
+            }
+        }
+        while let Some(ev) = c_conn.poll() {
+            if matches!(ev, Event::Connected) {
+                c_connected = true;
+            }
+        }
+        if let (Some(sh), Some(ref mut sc)) = (s_handle_opt, s_conn_opt.as_mut()) {
+            loop {
+                tx_buf.clear();
+                let Some(tr) = sc.poll_transmit(t, 1, &mut tx_buf) else {
+                    break;
+                };
+                resp_buf.clear();
+                if let Some(DatagramEvent::ConnectionEvent(_, cev)) = c_ep.handle(
+                    t,
+                    s_addr,
+                    None,
+                    None,
+                    BytesMut::from(&tx_buf[..tr.size]),
+                    &mut resp_buf,
+                ) {
+                    c_conn.handle_event(cev);
+                }
+            }
+            while let Some(ev) = sc.poll_endpoint_events() {
+                if let Some(cev) = s_ep.handle_event(sh, ev) {
+                    sc.handle_event(cev);
+                }
+            }
+            while let Some(ev) = sc.poll() {
+                if matches!(ev, Event::Connected) {
+                    s_connected = true;
+                }
+            }
+        }
+        if c_connected && s_connected {
+            break;
+        }
+    }
+    assert!(
+        c_connected && s_connected,
+        "initial A2-Lite handshake failed"
+    );
+
+    // 模拟出口进程重启：彻底丢弃旧 Server Endpoint，用相同 A2LiteConfig 新建无状态 Server Endpoint
+    drop(s_conn_opt);
+    drop(s_ep);
+    let mut s_ep_restarted = Endpoint::new(
+        Arc::new(build_endpoint_config_for_a2lite(mtu, Some(&s_a2))),
+        Some(build_a2lite_quic_server_config(s_transport, s_a2)),
+        true,
+        None,
+    );
+
+    // 客户端在旧连接上开新流发数据 -> 重启后的服务端首包回发合法 RFC 9000 Stateless Reset
+    let sid = c_conn.streams().open(Dir::Bi).unwrap();
+    c_conn
+        .send_stream(sid)
+        .write(b"stale-after-restart")
+        .unwrap();
+    let t_after = start + Duration::from_secs(1);
+    let mut got_reset = false;
+    loop {
+        tx_buf.clear();
+        let Some(tr) = c_conn.poll_transmit(t_after, 1, &mut tx_buf) else {
+            break;
+        };
+        resp_buf.clear();
+        if let Some(DatagramEvent::Response(_)) = s_ep_restarted.handle(
+            t_after,
+            c_addr,
+            None,
+            None,
+            BytesMut::from(&tx_buf[..tr.size]),
+            &mut resp_buf,
+        ) {
+            assert!(
+                !resp_buf.is_empty(),
+                "Stateless Reset response must be non-empty"
+            );
+            let mut c_resp = Vec::new();
+            if let Some(DatagramEvent::ConnectionEvent(_, cev)) = c_ep.handle(
+                t_after,
+                s_addr,
+                None,
+                None,
+                BytesMut::from(&resp_buf[..]),
+                &mut c_resp,
+            ) {
+                c_conn.handle_event(cev);
+            }
+        }
+        while let Some(ev) = c_conn.poll() {
+            if matches!(
+                ev,
+                Event::ConnectionLost {
+                    reason: quinn_proto::ConnectionError::Reset
+                }
+            ) {
+                got_reset = true;
+            }
+        }
+    }
+    assert!(
+        got_reset,
+        "Client MUST receive ConnectionError::Reset on first packet after A2-Lite exit restart!"
+    );
+}
+
+#[test]
+fn test_noop_quic_survives_delayed_pn_wrap_without_unsent_packet_acked() {
+    use bytes::BytesMut;
+    use quinn_proto::{DatagramEvent, Dir, Endpoint, Event};
+
+    let mtu = 1200u16;
+    let start = Instant::now();
+    let c_transport = build_transport_config(mtu, Arc::new(BrutalConfig::new(50_000_000)), 0, None);
+    let s_transport = build_transport_config(mtu, Arc::new(BrutalConfig::new(50_000_000)), 0, None);
+
+    let mut c_ep = Endpoint::new(Arc::new(build_endpoint_config(mtu)), None, true, None);
+    let mut s_ep = Endpoint::new(
+        Arc::new(build_endpoint_config(mtu)),
+        Some(build_quic_server_config(s_transport)),
+        true,
+        None,
+    );
+
+    let c_addr: SocketAddr = "127.0.0.1:42101".parse().unwrap();
+    let s_addr: SocketAddr = "127.0.0.1:42102".parse().unwrap();
+    let (c_handle, mut c_conn) = c_ep
+        .connect(
+            start,
+            build_quic_client_config(c_transport),
+            s_addr,
+            "noop-pn-wrap",
+        )
+        .unwrap();
+    let mut s_conn_opt = None;
+    let mut s_handle_opt = None;
+    let mut c_connected = false;
+    let mut s_connected = false;
+    let mut tx_buf = Vec::new();
+    let mut resp_buf = Vec::new();
+    let mut now = start;
+
+    let pump = |now: Instant,
+                c_ep: &mut Endpoint,
+                c_handle: quinn_proto::ConnectionHandle,
+                c_conn: &mut quinn_proto::Connection,
+                s_ep: &mut Endpoint,
+                s_handle_opt: &mut Option<quinn_proto::ConnectionHandle>,
+                s_conn_opt: &mut Option<quinn_proto::Connection>,
+                c_connected: &mut bool,
+                s_connected: &mut bool,
+                held_u8_short: &mut Option<Vec<u8>>,
+                s_short_sent: &mut usize,
+                tx_buf: &mut Vec<u8>,
+                resp_buf: &mut Vec<u8>| {
+        c_conn.handle_timeout(now);
+        loop {
+            tx_buf.clear();
+            let Some(tr) = c_conn.poll_transmit(now, 1, tx_buf) else {
+                break;
+            };
+            resp_buf.clear();
+            match s_ep.handle(
+                now,
+                c_addr,
+                None,
+                None,
+                BytesMut::from(&tx_buf[..tr.size]),
+                resp_buf,
+            ) {
+                Some(DatagramEvent::NewConnection(inc)) => {
+                    resp_buf.clear();
+                    let (sh, sc) = s_ep.accept(inc, now, resp_buf, None).unwrap();
+                    *s_handle_opt = Some(sh);
+                    *s_conn_opt = Some(sc);
+                }
+                Some(DatagramEvent::ConnectionEvent(_, cev)) => {
+                    if let Some(ref mut sc) = s_conn_opt {
+                        sc.handle_event(cev);
+                    }
+                }
+                _ => {}
+            }
+        }
+        while let Some(ev) = c_conn.poll_endpoint_events() {
+            if let Some(cev) = c_ep.handle_event(c_handle, ev) {
+                c_conn.handle_event(cev);
+            }
+        }
+        while let Some(ev) = c_conn.poll() {
+            match ev {
+                Event::Connected => *c_connected = true,
+                Event::ConnectionLost { reason } => {
+                    panic!(
+                        "client unexpectedly closed during PN wrap test: {:?}",
+                        reason
+                    );
+                }
+                _ => {}
+            }
+        }
+        if let (Some(sh), Some(ref mut sc)) = (*s_handle_opt, s_conn_opt.as_mut()) {
+            sc.handle_timeout(now);
+            loop {
+                tx_buf.clear();
+                let Some(tr) = sc.poll_transmit(now, 1, tx_buf) else {
+                    break;
+                };
+                let pkt = &tx_buf[..tr.size];
+                if (pkt[0] & 0x80) == 0 {
+                    *s_short_sent += 1;
+                    // 截留 1 个早期 U8 短包（pn_len == 1，first_byte & 0x03 == 0）
+                    if held_u8_short.is_none() && *s_short_sent >= 5 && (pkt[0] & 0x03) == 0 {
+                        *held_u8_short = Some(pkt.to_vec());
+                        continue;
+                    }
+                }
+                resp_buf.clear();
+                if let Some(DatagramEvent::ConnectionEvent(_, cev)) =
+                    c_ep.handle(now, s_addr, None, None, BytesMut::from(pkt), resp_buf)
+                {
+                    c_conn.handle_event(cev);
+                }
+            }
+            while let Some(ev) = sc.poll_endpoint_events() {
+                if let Some(cev) = s_ep.handle_event(sh, ev) {
+                    sc.handle_event(cev);
+                }
+            }
+            while let Some(ev) = sc.poll() {
+                match ev {
+                    Event::Connected => *s_connected = true,
+                    Event::ConnectionLost { reason } => {
+                        panic!(
+                            "server unexpectedly closed during PN wrap test: {:?}",
+                            reason
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    let mut held_u8_short = None;
+    let mut s_short_sent = 0usize;
+    for _ in 0..40 {
+        now += Duration::from_millis(5);
+        pump(
+            now,
+            &mut c_ep,
+            c_handle,
+            &mut c_conn,
+            &mut s_ep,
+            &mut s_handle_opt,
+            &mut s_conn_opt,
+            &mut c_connected,
+            &mut s_connected,
+            &mut held_u8_short,
+            &mut s_short_sent,
+            &mut tx_buf,
+            &mut resp_buf,
+        );
+        if c_connected && s_connected {
+            break;
+        }
+    }
+    assert!(c_connected && s_connected, "Noop handshake failed");
+
+    // 服务端连续发送 200+ 个短包，确保捕获早期 U8 短包并令 rx_packet 推进超过半窗（>140）但 < 256
+    let sid = c_conn.streams().open(Dir::Bi).unwrap();
+    c_conn.send_stream(sid).write(b"trigger").unwrap();
+    for _ in 0..20 {
+        now += Duration::from_millis(5);
+        pump(
+            now,
+            &mut c_ep,
+            c_handle,
+            &mut c_conn,
+            &mut s_ep,
+            &mut s_handle_opt,
+            &mut s_conn_opt,
+            &mut c_connected,
+            &mut s_connected,
+            &mut held_u8_short,
+            &mut s_short_sent,
+            &mut tx_buf,
+            &mut resp_buf,
+        );
+    }
+    let s_sid = s_conn_opt
+        .as_mut()
+        .unwrap()
+        .streams()
+        .accept(Dir::Bi)
+        .expect("server must accept bidi stream");
+    assert_eq!(s_sid, sid);
+    let chunk = vec![0x5Au8; 1000];
+    let mut target_sent = 0usize;
+    while s_short_sent < 170 {
+        if let Some(ref mut sc) = s_conn_opt {
+            if let Ok(n) = sc.send_stream(sid).write(&chunk) {
+                target_sent += n;
+            }
+        }
+        now += Duration::from_millis(5);
+        pump(
+            now,
+            &mut c_ep,
+            c_handle,
+            &mut c_conn,
+            &mut s_ep,
+            &mut s_handle_opt,
+            &mut s_conn_opt,
+            &mut c_connected,
+            &mut s_connected,
+            &mut held_u8_short,
+            &mut s_short_sent,
+            &mut tx_buf,
+            &mut resp_buf,
+        );
+    }
+    let delayed_pkt = held_u8_short
+        .clone()
+        .expect("expected to capture at least one U8 short-header packet");
+
+    // 将早期 U8 短包延迟注入客户端：PacketNumber::expand 会将其回绕至 pn + 256 > server.next_packet_number，
+    // 修复后的 8B NoopPacketKey 必须静默拒绝该包，绝不能让客户端 ACK 未发送包导致服务端 PROTOCOL_VIOLATION！
+    resp_buf.clear();
+    if let Some(DatagramEvent::ConnectionEvent(_, cev)) = c_ep.handle(
+        now,
+        s_addr,
+        None,
+        None,
+        BytesMut::from(&delayed_pkt[..]),
+        &mut resp_buf,
+    ) {
+        c_conn.handle_event(cev);
+    }
+
+    // 再继续收发若干轮并确认连接完好、流数据完整到达
+    let tail = b"after-wrap-ok";
+    s_conn_opt
+        .as_mut()
+        .unwrap()
+        .send_stream(sid)
+        .write(tail)
+        .unwrap();
+    s_conn_opt
+        .as_mut()
+        .unwrap()
+        .send_stream(sid)
+        .finish()
+        .unwrap();
+    target_sent += tail.len();
+    let mut total_read = 0usize;
+    for _ in 0..80 {
+        now += Duration::from_millis(10);
+        pump(
+            now,
+            &mut c_ep,
+            c_handle,
+            &mut c_conn,
+            &mut s_ep,
+            &mut s_handle_opt,
+            &mut s_conn_opt,
+            &mut c_connected,
+            &mut s_connected,
+            &mut held_u8_short,
+            &mut s_short_sent,
+            &mut tx_buf,
+            &mut resp_buf,
+        );
+        while let Ok(mut chunks) = c_conn.recv_stream(sid).read(true) {
+            let mut got = false;
+            while let Ok(Some(c)) = chunks.next(4096) {
+                total_read += c.bytes.len();
+                got = true;
+            }
+            let _ = chunks.finalize();
+            if !got {
+                break;
+            }
+        }
+        if total_read >= target_sent {
+            break;
+        }
+    }
+    assert_eq!(
+        total_read, target_sent,
+        "all stream bytes must arrive intact after PN wrap drop"
+    );
+}
+
+#[test]
+fn test_noop_quic_survives_key_update_and_stale_phase_replay_without_key_update_error() {
+    use bytes::BytesMut;
+    use quinn_proto::{DatagramEvent, Dir, Endpoint, Event};
+
+    let mtu = 1200u16;
+    let start = Instant::now();
+    let c_transport = build_transport_config(mtu, Arc::new(BrutalConfig::new(50_000_000)), 0, None);
+    let s_transport = build_transport_config(mtu, Arc::new(BrutalConfig::new(50_000_000)), 0, None);
+
+    let mut c_ep = Endpoint::new(Arc::new(build_endpoint_config(mtu)), None, true, None);
+    let mut s_ep = Endpoint::new(
+        Arc::new(build_endpoint_config(mtu)),
+        Some(build_quic_server_config(s_transport)),
+        true,
+        None,
+    );
+
+    let c_addr: SocketAddr = "127.0.0.1:42103".parse().unwrap();
+    let s_addr: SocketAddr = "127.0.0.1:42104".parse().unwrap();
+    let (c_handle, mut c_conn) = c_ep
+        .connect(
+            start,
+            build_quic_client_config(c_transport),
+            s_addr,
+            "noop-ku",
+        )
+        .unwrap();
+    let mut s_conn_opt = None;
+    let mut s_handle_opt = None;
+    let mut c_connected = false;
+    let mut s_connected = false;
+    let mut tx_buf = Vec::new();
+    let mut resp_buf = Vec::new();
+    let mut now = start;
+    let mut phase0_pkt: Option<Vec<u8>> = None;
+    let mut phase1_pkt: Option<Vec<u8>> = None;
+
+    let pump = |now: Instant,
+                c_ep: &mut Endpoint,
+                c_handle: quinn_proto::ConnectionHandle,
+                c_conn: &mut quinn_proto::Connection,
+                s_ep: &mut Endpoint,
+                s_handle_opt: &mut Option<quinn_proto::ConnectionHandle>,
+                s_conn_opt: &mut Option<quinn_proto::Connection>,
+                c_connected: &mut bool,
+                s_connected: &mut bool,
+                phase0_pkt: &mut Option<Vec<u8>>,
+                phase1_pkt: &mut Option<Vec<u8>>,
+                tx_buf: &mut Vec<u8>,
+                resp_buf: &mut Vec<u8>| {
+        c_conn.handle_timeout(now);
+        loop {
+            tx_buf.clear();
+            let Some(tr) = c_conn.poll_transmit(now, 1, tx_buf) else {
+                break;
+            };
+            resp_buf.clear();
+            match s_ep.handle(
+                now,
+                c_addr,
+                None,
+                None,
+                BytesMut::from(&tx_buf[..tr.size]),
+                resp_buf,
+            ) {
+                Some(DatagramEvent::NewConnection(inc)) => {
+                    resp_buf.clear();
+                    let (sh, sc) = s_ep.accept(inc, now, resp_buf, None).unwrap();
+                    *s_handle_opt = Some(sh);
+                    *s_conn_opt = Some(sc);
+                }
+                Some(DatagramEvent::ConnectionEvent(_, cev)) => {
+                    if let Some(ref mut sc) = s_conn_opt {
+                        sc.handle_event(cev);
+                    }
+                }
+                _ => {}
+            }
+        }
+        while let Some(ev) = c_conn.poll_endpoint_events() {
+            if let Some(cev) = c_ep.handle_event(c_handle, ev) {
+                c_conn.handle_event(cev);
+            }
+        }
+        while let Some(ev) = c_conn.poll() {
+            match ev {
+                Event::Connected => *c_connected = true,
+                Event::ConnectionLost { reason } => {
+                    panic!("client closed during key-update replay test: {:?}", reason);
+                }
+                _ => {}
+            }
+        }
+        if let (Some(sh), Some(ref mut sc)) = (*s_handle_opt, s_conn_opt.as_mut()) {
+            sc.handle_timeout(now);
+            loop {
+                tx_buf.clear();
+                let Some(tr) = sc.poll_transmit(now, 1, tx_buf) else {
+                    break;
+                };
+                let pkt = &tx_buf[..tr.size];
+                if (pkt[0] & 0x80) == 0 {
+                    let kp = (pkt[0] & 0x04) != 0;
+                    if !kp && phase0_pkt.is_none() {
+                        *phase0_pkt = Some(pkt.to_vec());
+                    } else if kp && phase1_pkt.is_none() {
+                        *phase1_pkt = Some(pkt.to_vec());
+                    }
+                }
+                resp_buf.clear();
+                if let Some(DatagramEvent::ConnectionEvent(_, cev)) =
+                    c_ep.handle(now, s_addr, None, None, BytesMut::from(pkt), resp_buf)
+                {
+                    c_conn.handle_event(cev);
+                }
+            }
+            while let Some(ev) = sc.poll_endpoint_events() {
+                if let Some(cev) = s_ep.handle_event(sh, ev) {
+                    sc.handle_event(cev);
+                }
+            }
+            while let Some(ev) = sc.poll() {
+                match ev {
+                    Event::Connected => *s_connected = true,
+                    Event::ConnectionLost { reason } => {
+                        panic!("server closed during key-update replay test: {:?}", reason);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    for _ in 0..40 {
+        now += Duration::from_millis(5);
+        pump(
+            now,
+            &mut c_ep,
+            c_handle,
+            &mut c_conn,
+            &mut s_ep,
+            &mut s_handle_opt,
+            &mut s_conn_opt,
+            &mut c_connected,
+            &mut s_connected,
+            &mut phase0_pkt,
+            &mut phase1_pkt,
+            &mut tx_buf,
+            &mut resp_buf,
+        );
+        if c_connected && s_connected {
+            break;
+        }
+    }
+    assert!(c_connected && s_connected);
+
+    let sid = c_conn.streams().open(Dir::Bi).unwrap();
+    c_conn.send_stream(sid).write(b"hi").unwrap();
+    for _ in 0..10 {
+        now += Duration::from_millis(5);
+        pump(
+            now,
+            &mut c_ep,
+            c_handle,
+            &mut c_conn,
+            &mut s_ep,
+            &mut s_handle_opt,
+            &mut s_conn_opt,
+            &mut c_connected,
+            &mut s_connected,
+            &mut phase0_pkt,
+            &mut phase1_pkt,
+            &mut tx_buf,
+            &mut resp_buf,
+        );
+    }
+    let s_sid = s_conn_opt
+        .as_mut()
+        .unwrap()
+        .streams()
+        .accept(Dir::Bi)
+        .expect("server must accept bidi stream");
+    assert_eq!(s_sid, sid);
+    s_conn_opt
+        .as_mut()
+        .unwrap()
+        .send_stream(s_sid)
+        .write(b"phase0-data")
+        .unwrap();
+    for _ in 0..10 {
+        now += Duration::from_millis(5);
+        pump(
+            now,
+            &mut c_ep,
+            c_handle,
+            &mut c_conn,
+            &mut s_ep,
+            &mut s_handle_opt,
+            &mut s_conn_opt,
+            &mut c_connected,
+            &mut s_connected,
+            &mut phase0_pkt,
+            &mut phase1_pkt,
+            &mut tx_buf,
+            &mut resp_buf,
+        );
+    }
+    let stale_p0 = phase0_pkt
+        .clone()
+        .expect("must capture phase-0 short packet");
+
+    // 触发第 1 次 Key Update（phase 0 -> phase 1）
+    s_conn_opt.as_mut().unwrap().force_key_update();
+    s_conn_opt
+        .as_mut()
+        .unwrap()
+        .send_stream(sid)
+        .write(b"phase1-data")
+        .unwrap();
+    for _ in 0..15 {
+        now += Duration::from_millis(10);
+        pump(
+            now,
+            &mut c_ep,
+            c_handle,
+            &mut c_conn,
+            &mut s_ep,
+            &mut s_handle_opt,
+            &mut s_conn_opt,
+            &mut c_connected,
+            &mut s_connected,
+            &mut phase0_pkt,
+            &mut phase1_pkt,
+            &mut tx_buf,
+            &mut resp_buf,
+        );
+    }
+    let stale_p1 = phase1_pkt
+        .clone()
+        .expect("must capture phase-1 short packet");
+
+    // 推进时间超过 3*PTO 使客户端回收 prev_crypto，然后重放旧 phase-0 短包 ->
+    // quinn 会用 next_crypto (gen=2) 解密该包，8B NoopPacketKey 必须拒绝（绝不触发 KEY_UPDATE_ERROR！）
+    now += Duration::from_secs(5);
+    pump(
+        now,
+        &mut c_ep,
+        c_handle,
+        &mut c_conn,
+        &mut s_ep,
+        &mut s_handle_opt,
+        &mut s_conn_opt,
+        &mut c_connected,
+        &mut s_connected,
+        &mut phase0_pkt,
+        &mut phase1_pkt,
+        &mut tx_buf,
+        &mut resp_buf,
+    );
+    resp_buf.clear();
+    if let Some(DatagramEvent::ConnectionEvent(_, cev)) = c_ep.handle(
+        now,
+        s_addr,
+        None,
+        None,
+        BytesMut::from(&stale_p0[..]),
+        &mut resp_buf,
+    ) {
+        c_conn.handle_event(cev);
+    }
+
+    // 触发第 2 次 Key Update（phase 1 -> phase 2），推进超过 3*PTO 并同时重放 phase-0 与 phase-1 旧包
+    s_conn_opt.as_mut().unwrap().force_key_update();
+    s_conn_opt
+        .as_mut()
+        .unwrap()
+        .send_stream(sid)
+        .write(b"phase2-data")
+        .unwrap();
+    for _ in 0..15 {
+        now += Duration::from_millis(10);
+        pump(
+            now,
+            &mut c_ep,
+            c_handle,
+            &mut c_conn,
+            &mut s_ep,
+            &mut s_handle_opt,
+            &mut s_conn_opt,
+            &mut c_connected,
+            &mut s_connected,
+            &mut phase0_pkt,
+            &mut phase1_pkt,
+            &mut tx_buf,
+            &mut resp_buf,
+        );
+    }
+    now += Duration::from_secs(5);
+    pump(
+        now,
+        &mut c_ep,
+        c_handle,
+        &mut c_conn,
+        &mut s_ep,
+        &mut s_handle_opt,
+        &mut s_conn_opt,
+        &mut c_connected,
+        &mut s_connected,
+        &mut phase0_pkt,
+        &mut phase1_pkt,
+        &mut tx_buf,
+        &mut resp_buf,
+    );
+    for stale in [&stale_p0, &stale_p1] {
+        resp_buf.clear();
+        if let Some(DatagramEvent::ConnectionEvent(_, cev)) = c_ep.handle(
+            now,
+            s_addr,
+            None,
+            None,
+            BytesMut::from(&stale[..]),
+            &mut resp_buf,
+        ) {
+            c_conn.handle_event(cev);
+        }
+    }
+
+    // 最终验证新数据依然正常收发且连接零错误
+    s_conn_opt
+        .as_mut()
+        .unwrap()
+        .send_stream(sid)
+        .write(b"-final")
+        .unwrap();
+    s_conn_opt
+        .as_mut()
+        .unwrap()
+        .send_stream(sid)
+        .finish()
+        .unwrap();
+    let mut got = Vec::new();
+    for _ in 0..30 {
+        now += Duration::from_millis(10);
+        pump(
+            now,
+            &mut c_ep,
+            c_handle,
+            &mut c_conn,
+            &mut s_ep,
+            &mut s_handle_opt,
+            &mut s_conn_opt,
+            &mut c_connected,
+            &mut s_connected,
+            &mut phase0_pkt,
+            &mut phase1_pkt,
+            &mut tx_buf,
+            &mut resp_buf,
+        );
+        if let Ok(mut chunks) = c_conn.recv_stream(sid).read(true) {
+            while let Ok(Some(c)) = chunks.next(1024) {
+                got.extend_from_slice(&c.bytes);
+            }
+            let _ = chunks.finalize();
+        }
+    }
+    assert_eq!(got, b"phase0-dataphase1-dataphase2-data-final");
+}
+
+#[test]
+fn test_noop_deterministic_stateless_reset_and_acl_ipv4_mapped() {
+    use super::quic_crypto::build_endpoint_config_with_seed;
+
+    // 1) IPv4-mapped IPv6 `[::ffff:198.51.100.9]:443` 必须被 IPv4 ACL deny 规则命中拦截（P1-11）
+    let acl = AclConfig {
+        allow: vec![AclRule::parse("10.0.0.10/32:8443").unwrap()],
+        deny: vec![AclRule::parse("198.51.100.0/24").unwrap()],
+        reject_private: true,
+        outbound_ipv4_only: false,
+    };
+    assert!(!acl.is_allowed("[::ffff:198.51.100.9]:443".parse().unwrap()));
+    assert!(acl.is_allowed("[::ffff:10.0.0.10]:8443".parse().unwrap()));
+    assert!(!acl.is_allowed("[::ffff:10.0.0.99]:8443".parse().unwrap()));
+
+    // 2) Noop 服务端跨重启保持相同 server_seed 时，对旧 1-RTT 报文立即回发 Stateless Reset（P0-4）
+    let mut now = Instant::now();
+    let mtu = 1200u16;
+    let seed = b"deterministic-noop-server-seed-v1";
+    let c_addr: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+    let s_addr: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+
+    let c_transport = build_transport_config(mtu, Arc::new(BrutalConfig::new(10_000_000)), 0, None);
+    let s_transport = build_transport_config(mtu, Arc::new(BrutalConfig::new(10_000_000)), 0, None);
+
+    let mut c_ep = Endpoint::new(Arc::new(build_endpoint_config(mtu)), None, true, None);
+    let mut s_ep1 = Endpoint::new(
+        Arc::new(build_endpoint_config_with_seed(mtu, None, Some(seed))),
+        Some(build_quic_server_config(s_transport.clone())),
+        true,
+        None,
+    );
+
+    let (c_h, mut c_conn) = c_ep
+        .connect(now, build_quic_client_config(c_transport), s_addr, "test")
+        .unwrap();
+    let mut s_conn = None;
+    let mut s_h = None;
+    let mut tx_buf = Vec::new();
+    let mut resp_buf = Vec::new();
+
+    for _ in 0..20 {
+        now += Duration::from_millis(5);
+        while let Some(tr) = {
+            tx_buf.clear();
+            c_conn.poll_transmit(now, 1, &mut tx_buf)
+        } {
+            resp_buf.clear();
+            match s_ep1.handle(
+                now,
+                c_addr,
+                None,
+                None,
+                BytesMut::from(&tx_buf[..tr.size]),
+                &mut resp_buf,
+            ) {
+                Some(DatagramEvent::NewConnection(inc)) => {
+                    let (sh, sc) = s_ep1.accept(inc, now, &mut resp_buf, None).unwrap();
+                    s_h = Some(sh);
+                    s_conn = Some(sc);
+                }
+                Some(DatagramEvent::ConnectionEvent(_, cev)) => {
+                    if let Some(ref mut sc) = s_conn {
+                        sc.handle_event(cev);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let (Some(sh), Some(ref mut sc)) = (s_h, s_conn.as_mut()) {
+            while let Some(tr) = {
+                tx_buf.clear();
+                sc.poll_transmit(now, 1, &mut tx_buf)
+            } {
+                resp_buf.clear();
+                if let Some(DatagramEvent::ConnectionEvent(_, cev)) = c_ep.handle(
+                    now,
+                    s_addr,
+                    None,
+                    None,
+                    BytesMut::from(&tx_buf[..tr.size]),
+                    &mut resp_buf,
+                ) {
+                    c_conn.handle_event(cev);
+                }
+            }
+            while let Some(ev) = sc.poll_endpoint_events() {
+                if let Some(cev) = s_ep1.handle_event(sh, ev) {
+                    sc.handle_event(cev);
+                }
+            }
+            while sc.poll().is_some() {}
+        }
+        while let Some(ev) = c_conn.poll_endpoint_events() {
+            if let Some(cev) = c_ep.handle_event(c_h, ev) {
+                c_conn.handle_event(cev);
+            }
+        }
+        while c_conn.poll().is_some() {}
+    }
+
+    // 模拟服务端进程重启（丢弃旧 Endpoint + Connection，用同一 seed 新建 Endpoint）
+    drop(s_conn);
+    drop(s_ep1);
+    let mut s_ep2 = Endpoint::new(
+        Arc::new(build_endpoint_config_with_seed(mtu, None, Some(seed))),
+        Some(build_quic_server_config(s_transport)),
+        true,
+        None,
+    );
+
+    let sid = c_conn.streams().open(Dir::Bi).unwrap();
+    c_conn.send_stream(sid).write(&[0u8; 64]).unwrap();
+    tx_buf.clear();
+    let tr = c_conn.poll_transmit(now, 1, &mut tx_buf).unwrap();
+    resp_buf.clear();
+    let ev = s_ep2.handle(
+        now,
+        c_addr,
+        None,
+        None,
+        BytesMut::from(&tx_buf[..tr.size]),
+        &mut resp_buf,
+    );
+    assert!(
+        matches!(ev, Some(DatagramEvent::Response(_))) && !resp_buf.is_empty(),
+        "restarted Noop server must emit RFC 9000 Stateless Reset"
+    );
+
+    // 将 Stateless Reset 回包喂给客户端，客户端必须在 0-RTT 内立即识别断连（绝不永久半开！）
+    let mut dummy = Vec::new();
+    if let Some(DatagramEvent::ConnectionEvent(_, cev)) = c_ep.handle(
+        now,
+        s_addr,
+        None,
+        None,
+        BytesMut::from(&resp_buf[..]),
+        &mut dummy,
+    ) {
+        c_conn.handle_event(cev);
+    }
+    let mut saw_reset = false;
+    while let Some(ev) = c_conn.poll() {
+        if matches!(ev, Event::ConnectionLost { .. }) {
+            saw_reset = true;
+        }
+    }
+    assert!(saw_reset, "client must immediately detect Stateless Reset");
+}
+
+#[test]
+fn test_proxy_server_engine_drained_and_no_unauth_initial_eviction() {
+    use super::quic_crypto::build_endpoint_config;
+    use super::ProxyServerEngine;
+    use crate::constants::{SharedPoll, WAKE_TOKEN};
+    use mio::{Poll, Waker};
+
+    let poll = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN).unwrap());
+    let shared_poll = SharedPoll::new(poll.registry().try_clone().unwrap());
+    let listen_addr: SocketAddr = "127.0.0.1:42000".parse().unwrap();
+    let flow_addr: SocketAddr = "[fd00:7265::1:0:65:1]:1".parse().unwrap();
+    let seed = b"unit-test-trunk-seed-101";
+
+    let mut srv = ProxyServerEngine::new_for_trunk_with_seed(
+        shared_poll,
+        waker,
+        listen_addr,
+        1488,
+        None,
+        false,
+        100_000_000,
+        100_000_000,
+        AclConfig::default(),
+        None,
+        Some(seed),
+    )
+    .unwrap();
+
+    let mut now = Instant::now();
+    let mtu = 1200u16;
+    let c_transport = build_transport_config(mtu, Arc::new(BrutalConfig::new(10_000_000)), 0, None);
+    let mut c_ep = Endpoint::new(Arc::new(build_endpoint_config(mtu)), None, true, None);
+    let (c_h, mut c_conn) = c_ep
+        .connect(
+            now,
+            build_quic_client_config(c_transport.clone()),
+            listen_addr,
+            "cloak-proxy.internal",
+        )
+        .unwrap();
+
+    let mut tx_buf = Vec::new();
+    let mut resp_buf = Vec::new();
+    for _ in 0..20 {
+        now += Duration::from_millis(5);
+        while let Some(tr) = {
+            tx_buf.clear();
+            c_conn.poll_transmit(now, 1, &mut tx_buf)
+        } {
+            srv.feed_trunk_rx_owned(flow_addr, tx_buf[..tr.size].to_vec());
+        }
+        let mut s_out = Vec::new();
+        let _ = srv.drive_trunk(now, &mut |_fa, pkt, _t| s_out.push(pkt.to_vec()));
+        for pkt in s_out {
+            resp_buf.clear();
+            if let Some(DatagramEvent::ConnectionEvent(_, cev)) = c_ep.handle(
+                now,
+                listen_addr,
+                None,
+                None,
+                BytesMut::from(&pkt[..]),
+                &mut resp_buf,
+            ) {
+                c_conn.handle_event(cev);
+            }
+        }
+        while let Some(ev) = c_conn.poll_endpoint_events() {
+            if let Some(cev) = c_ep.handle_event(c_h, ev) {
+                c_conn.handle_event(cev);
+            }
+        }
+        while c_conn.poll().is_some() {}
+    }
+    assert_eq!(srv.active_conn_count(), 1);
+
+    // 1) 未完成 1-RTT ClientFinished 的伪造/迟到 Initial 首包绝不能把已建连主连接踢掉（P0-7）
+    let mut rogue_ep = Endpoint::new(Arc::new(build_endpoint_config(mtu)), None, true, None);
+    let (_r_h, mut rogue_conn) = rogue_ep
+        .connect(
+            now,
+            build_quic_client_config(c_transport),
+            listen_addr,
+            "cloak-proxy.internal",
+        )
+        .unwrap();
+    tx_buf.clear();
+    let r_init = rogue_conn.poll_transmit(now, 1, &mut tx_buf).unwrap();
+    srv.feed_trunk_rx_owned(flow_addr, tx_buf[..r_init.size].to_vec());
+    let _ = srv.drive_trunk(now, &mut |_, _, _| {});
+    // 此时主连接仍在，半开连接共存（共 2 条）；超过 15s 后半开连接被 gc_trunk_timers 回收而主连接完好！
+    assert_eq!(srv.active_conn_count(), 2);
+    srv.gc_trunk_timers(now + Duration::from_secs(16));
+    assert_eq!(srv.active_conn_count(), 1);
+
+    // 2) on_outer_flow_closed 调用 EndpointEvent::drained() 后，旧 CID 发来的短包必须立即触发 Stateless Reset（P0-5）
+    srv.on_outer_flow_closed(flow_addr);
+    assert_eq!(srv.active_conn_count(), 0);
+    let sid = c_conn.streams().open(Dir::Bi).unwrap();
+    c_conn.send_stream(sid).write(&[0xABu8; 64]).unwrap();
+    tx_buf.clear();
+    let tr = c_conn.poll_transmit(now, 1, &mut tx_buf).unwrap();
+    srv.feed_trunk_rx_owned(flow_addr, tx_buf[..tr.size].to_vec());
+    let mut resets = Vec::new();
+    let _ = srv.drive_trunk(now, &mut |_fa, pkt, _t| resets.push(pkt.to_vec()));
+    assert!(
+        !resets.is_empty(),
+        "EndpointEvent::drained() must clear old CID so server emits Stateless Reset"
+    );
+    srv.shutdown_trunk();
 }

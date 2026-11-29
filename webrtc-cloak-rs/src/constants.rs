@@ -70,6 +70,8 @@ pub const CTRL_FRAME_BUF_LEN: usize = 256;
 pub const SOCK_BUF_4MIB: usize = 4 * 1024 * 1024;
 /// 主监听套接字、客户端上游套接字及压测套接字收发内核缓冲大小（8 MiB）。
 pub const SOCK_BUF_8MIB: usize = 8 * 1024 * 1024;
+/// 高吞吐透传/干线套接字收发内核缓冲大小（16 MiB，由内核 `rmem_max`/`wmem_max` 自动钳位）。
+pub const SOCK_BUF_16MIB: usize = 16 * 1024 * 1024;
 /// `mio::Events` 单次 poll 事件数组容量。
 pub const MIO_EVENTS_CAP: usize = 256;
 /// 可选 Linux UDP 批量收发（`recvmmsg`/`sendmmsg`）默认关闭（`0` = 单包路径，按 `--udp-batch` 显式开启）。
@@ -159,7 +161,7 @@ pub const SRTP_PATH_CHALLENGE_MAGIC: u16 = 0xFFFD;
 pub const SRTP_HANDOVER_MAGIC: u16 = 0xFFFC;
 /// 反向隧道多路复用 L4 UDP 数据帧魔数（`0xFFFB || len(2B) || flow_id(4B) || payload`）。
 pub const SRTP_REVERSE_DATA_MAGIC: u16 = 0xFFFB;
-/// 反向隧道带内控制帧魔数（`0xFFFA || len(2B) || ctrl_payload`）。
+/// 反向隧道控制帧魔数（`0xFFFA || len(2B) || ctrl_payload`）。
 pub const SRTP_REVERSE_CTRL_MAGIC: u16 = 0xFFFA;
 /// 反向隧道控制帧操作码：Agent 上线注册（`[0x01, version=1]`）。
 pub const REV_OP_HELLO: u8 = 0x01;
@@ -167,6 +169,14 @@ pub const REV_OP_HELLO: u8 = 0x01;
 pub const REV_OP_HELLO_ACK: u8 = 0x02;
 /// 反向隧道控制帧操作码：流空闲回收通知（`[0x03, flow_id_be(4B)]`）。
 pub const REV_OP_FLOW_CLOSE: u8 = 0x03;
+/// 共享干线控制帧操作码：中继向入口反推下一跳断链（`[0x10, label_be(4B), reason(1B)]`）。
+pub const TRUNK_OP_CIRCUIT_DOWN: u8 = 0x10;
+/// 共享干线控制帧操作码：宿主中继向反向挂载节点回报全网连通度（`[0x11, reachable_relays(1B), flags(1B)]`）。
+pub const TRUNK_OP_MESH_HEARTBEAT: u8 = 0x11;
+/// 共享干线控制帧操作码：反向节点声明自身 `node_id` 注册挂载（`[0x12, version(1B), id_len(1B), node_id...]`）。
+pub const TRUNK_OP_PEER_HELLO: u8 = 0x12;
+/// 共享干线控制帧操作码：宿主中继确认反向节点挂载（`[0x13, status(1B), reachable_relays(1B)]`）。
+pub const TRUNK_OP_PEER_HELLO_ACK: u8 = 0x13;
 /// 反向隧道控制帧协议版本号。
 pub const REV_PROTO_VERSION: u8 = 0x01;
 /// 路径挑战控制帧操作码：服务端发往候选地址的挑战请求。
@@ -251,5 +261,116 @@ impl SharedPoll {
     #[inline]
     pub(crate) fn registry(&self) -> &mio::Registry {
         &self.0
+    }
+}
+
+/// 判定非阻塞 UDP/TCP `recv` / `recv_from` / `accept` 在边缘触发（`EPOLLET` / `EV_CLEAR`）循环中
+/// 是否属于可安全忽略并必须继续排空内核接收队列的瞬态错误（如异步 ICMP `ECONNREFUSED`、`EINTR` 等）。
+#[inline]
+pub fn is_transient_socket_err(e: &std::io::Error) -> bool {
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = e.raw_os_error() {
+        if matches!(
+            code,
+            libc::EHOSTUNREACH | libc::ENETUNREACH | libc::EMSGSIZE | libc::EAGAIN
+        ) && e.kind() != std::io::ErrorKind::WouldBlock
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 为长生命周期代理/门面 TCP 流启用跨平台内核 `SO_KEEPALIVE`（60s 空闲探测、15s 间隔），
+/// 防止对端崩溃或 NAT 静默老化后残留永久半开套接字。
+pub fn enable_tcp_keepalive(stream: &mio::net::TcpStream) {
+    let sock = socket2::SockRef::from(stream);
+    let mut ka = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    {
+        ka = ka.with_interval(Duration::from_secs(15));
+    }
+    let _ = sock.set_tcp_keepalive(&ka);
+}
+
+/// 跨 32/64 位架构的 64 位原子计数器包装：
+/// 64 位原子平台（x86_64/aarch64/riscv64/loongarch64/powerpc64le/i686/armv7）零开销直通 `AtomicU64`；
+/// 无 64 位原子的 32 位目标（如 `armv5te` / `arm`）自动回退 `Mutex<u64>`。
+#[derive(Debug)]
+#[cfg(target_has_atomic = "64")]
+pub struct PortableAtomicU64(std::sync::atomic::AtomicU64);
+
+#[derive(Debug)]
+#[cfg(not(target_has_atomic = "64"))]
+pub struct PortableAtomicU64(std::sync::Mutex<u64>);
+
+impl Default for PortableAtomicU64 {
+    #[inline]
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+#[cfg(target_has_atomic = "64")]
+impl PortableAtomicU64 {
+    #[inline]
+    pub const fn new(v: u64) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(v))
+    }
+
+    #[inline]
+    pub fn load(&self, order: std::sync::atomic::Ordering) -> u64 {
+        self.0.load(order)
+    }
+
+    #[inline]
+    pub fn store(&self, val: u64, order: std::sync::atomic::Ordering) {
+        self.0.store(val, order);
+    }
+
+    #[inline]
+    pub fn fetch_add(&self, val: u64, order: std::sync::atomic::Ordering) -> u64 {
+        self.0.fetch_add(val, order)
+    }
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+impl PortableAtomicU64 {
+    #[inline]
+    pub const fn new(v: u64) -> Self {
+        Self(std::sync::Mutex::new(v))
+    }
+
+    #[inline]
+    pub fn load(&self, _order: std::sync::atomic::Ordering) -> u64 {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline]
+    pub fn store(&self, val: u64, _order: std::sync::atomic::Ordering) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = val;
+    }
+
+    #[inline]
+    pub fn fetch_add(&self, val: u64, _order: std::sync::atomic::Ordering) -> u64 {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *g;
+        *g = prev.wrapping_add(val);
+        prev
     }
 }

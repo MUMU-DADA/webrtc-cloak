@@ -2,7 +2,8 @@
 //! 及 `SIGHUP` 不断网过渡期 `AB` 双模热切换。
 
 use super::{
-    log, PassthroughConfig, PassthroughTable, RelayConfig, RelayUpstreamConfig, RELAY_QUIET,
+    log, PassthroughConfig, PassthroughSlot, PassthroughTable, RelayBarrierBus, RelayBarrierOp,
+    RelayConfig, RelayUpstreamConfig, RELAY_QUIET,
 };
 use crate::bypass::{BypassConfig, BypassWorker};
 use crate::client::{
@@ -11,12 +12,12 @@ use crate::client::{
 };
 use crate::constants::{
     outer_udp_hdr_len, SharedPoll, DEFAULT_ROTATE_COOLDOWN_SECS, LISTEN_TOKEN, MIO_EVENTS_CAP,
-    REVERSE_LISTEN_TOKEN, SOCK_BUF_8MIB, TELEMETRY_DEFAULT_INTERVAL_SECS, WAKE_TOKEN,
+    REVERSE_LISTEN_TOKEN, SOCK_BUF_16MIB, TELEMETRY_DEFAULT_INTERVAL_SECS, WAKE_TOKEN,
     WORKER_QUIET_STOP_POLL_MS,
 };
 #[cfg(unix)]
 use crate::constants::{RELOAD_PIPE_TOKEN, SHUTDOWN_PIPE_TOKEN};
-use crate::hot_reload::{load_relay_hot_config, read_psk_file, resolve_host_port};
+use crate::hot_reload::{load_relay_hot_config, read_psk_file, resolve_host_port, RelayHotConfig};
 #[cfg(unix)]
 use crate::protocol::drain_reload_pipe;
 use crate::protocol::{
@@ -386,7 +387,129 @@ fn apply_relay_hot_reload(
             return;
         }
     };
+    apply_relay_hot_config(worker_id, &hot, runtime, defaults);
+}
 
+fn apply_relay_barrier_op(
+    worker_id: usize,
+    op: RelayBarrierOp,
+    runtime: &mut Option<RelayRuntime>,
+    defaults: &mut RelayHotDefaults,
+) {
+    match op {
+        RelayBarrierOp::StagePassthrough(slot) => {
+            defaults.upstream_addr = slot.target_addr;
+            match runtime.as_mut() {
+                Some(RelayRuntime::PurePassthrough { pt, .. }) => {
+                    pt.set_staging_slot(slot);
+                }
+                Some(RelayRuntime::Managed { pt, pt_policy, .. }) => {
+                    let table = pt.get_or_insert_with(|| {
+                        PassthroughTable::new(
+                            worker_id,
+                            defaults.make_passthrough_cfg(slot.target_addr),
+                            defaults.shared_poll.clone(),
+                        )
+                    });
+                    table.set_staging_slot(slot);
+                    if *pt_policy == RelayPassthroughPolicy::Disabled {
+                        *pt_policy = RelayPassthroughPolicy::FallbackOnUnauth;
+                    }
+                }
+                None => {}
+            }
+        }
+        RelayBarrierOp::CommitStaging => match runtime.as_mut() {
+            Some(RelayRuntime::PurePassthrough { pt, .. }) => {
+                if pt.commit_staging_slot() {
+                    defaults.upstream_addr = pt.target_addr();
+                }
+            }
+            Some(RelayRuntime::Managed { pt, pt_policy, .. }) => {
+                if let Some(table) = pt.as_mut() {
+                    if table.commit_staging_slot() {
+                        defaults.upstream_addr = table.target_addr();
+                        *pt_policy = RelayPassthroughPolicy::PreferPassthrough;
+                    }
+                }
+            }
+            None => {}
+        },
+        RelayBarrierOp::CommitSlot(slot_id) => match runtime.as_mut() {
+            Some(RelayRuntime::PurePassthrough { pt, .. }) => {
+                if pt.commit_named_staging_slot(&slot_id) {
+                    defaults.upstream_addr = pt.target_addr();
+                }
+            }
+            Some(RelayRuntime::Managed { pt, pt_policy, .. }) => {
+                if let Some(table) = pt.as_mut() {
+                    if table.commit_named_staging_slot(&slot_id) {
+                        defaults.upstream_addr = table.target_addr();
+                        *pt_policy = RelayPassthroughPolicy::PreferPassthrough;
+                    }
+                }
+            }
+            None => {}
+        },
+        RelayBarrierOp::AbortStaging => match runtime.as_mut() {
+            Some(RelayRuntime::PurePassthrough { pt, .. }) => {
+                pt.abort_staging_slot();
+            }
+            Some(RelayRuntime::Managed { pt, .. }) => {
+                if let Some(table) = pt.as_mut() {
+                    table.abort_staging_slot();
+                }
+            }
+            None => {}
+        },
+        RelayBarrierOp::AbortSlot(slot_id) => match runtime.as_mut() {
+            Some(RelayRuntime::PurePassthrough { pt, .. }) => {
+                pt.abort_named_staging_slot(&slot_id);
+            }
+            Some(RelayRuntime::Managed { pt, .. }) => {
+                if let Some(table) = pt.as_mut() {
+                    table.abort_named_staging_slot(&slot_id);
+                }
+            }
+            None => {}
+        },
+        RelayBarrierOp::RemoveSlot(slot_id) => match runtime.as_mut() {
+            Some(RelayRuntime::PurePassthrough { pt, .. }) => {
+                pt.remove_named_slot(&slot_id);
+            }
+            Some(RelayRuntime::Managed { pt, .. }) => {
+                if let Some(table) = pt.as_mut() {
+                    table.remove_named_slot(&slot_id);
+                }
+            }
+            None => {}
+        },
+        RelayBarrierOp::SetActiveSlot(slot) => {
+            defaults.upstream_addr = slot.target_addr;
+            match runtime.as_mut() {
+                Some(RelayRuntime::PurePassthrough { pt, .. }) => {
+                    pt.set_active_slot(slot);
+                }
+                Some(RelayRuntime::Managed { pt, .. }) => {
+                    if let Some(table) = pt.as_mut() {
+                        table.set_active_slot(slot);
+                    }
+                }
+                None => {}
+            }
+        }
+        RelayBarrierOp::HotSwitch(hot) => {
+            apply_relay_hot_config(worker_id, &hot, runtime, defaults);
+        }
+    }
+}
+
+fn apply_relay_hot_config(
+    worker_id: usize,
+    hot: &RelayHotConfig,
+    runtime: &mut Option<RelayRuntime>,
+    defaults: &mut RelayHotDefaults,
+) {
     let current_mode = match runtime.as_ref() {
         Some(RelayRuntime::PurePassthrough { .. }) => "passthrough",
         Some(RelayRuntime::Managed {
@@ -741,6 +864,8 @@ pub(super) fn run_relay_worker(
     seen_txids: Arc<Mutex<SeenTxidCache>>,
     registry: Arc<SharedV4Registry>,
     telemetry: Option<Arc<TelemetryHub>>,
+    barrier_bus: Option<Arc<RelayBarrierBus>>,
+    initial_slot: Option<PassthroughSlot>,
 ) -> std::io::Result<()> {
     let quiet = cfg.ingress.quiet;
     let stop = cfg.ingress.stop.clone();
@@ -760,9 +885,15 @@ pub(super) fn run_relay_worker(
 
     RELAY_QUIET.with(|q| q.set(quiet));
     let mut poll = Poll::new()?;
-    if workers > 1 {
+    if workers > 1 || barrier_bus.is_some() {
         if let Ok(waker) = Waker::new(poll.registry(), WAKE_TOKEN) {
-            registry.set_waker(worker_id, Arc::new(waker));
+            let waker = Arc::new(waker);
+            if workers > 1 {
+                registry.set_waker(worker_id, Arc::clone(&waker));
+            }
+            if let Some(ref bus) = barrier_bus {
+                bus.register_worker(worker_id, waker);
+            }
         }
     }
     register_shutdown_poll(&poll, quiet, stop.is_some());
@@ -856,10 +987,13 @@ pub(super) fn run_relay_worker(
 
     let mut runtime: Option<RelayRuntime> = match cfg.upstream {
         RelayUpstreamConfig::Passthrough(pcfg) => {
-            let mut listen_sock = make_udp_socket(listen_addr, None, reuse_port, SOCK_BUF_8MIB)?;
+            let mut listen_sock = make_udp_socket(listen_addr, None, reuse_port, SOCK_BUF_16MIB)?;
             poll.registry()
                 .register(&mut listen_sock, LISTEN_TOKEN, Interest::READABLE)?;
-            let pt = PassthroughTable::new(worker_id, pcfg, shared_poll.clone());
+            let mut pt = PassthroughTable::new(worker_id, pcfg, shared_poll.clone());
+            if let Some(slot) = initial_slot {
+                pt.set_active_slot(slot);
+            }
             Some(RelayRuntime::PurePassthrough { listen_sock, pt })
         }
         other => {
@@ -960,11 +1094,20 @@ pub(super) fn run_relay_worker(
         .unwrap_or(Duration::from_secs(TELEMETRY_DEFAULT_INTERVAL_SECS));
     let mut last_telemetry = Instant::now();
     let mut last_stats = last_telemetry;
+    let mut local_barrier_epoch: u64 = 0;
     let mut events = Events::with_capacity(MIO_EVENTS_CAP);
 
     loop {
         if is_shutdown_requested(stop.as_ref(), quiet) {
             break;
+        }
+
+        if let Some(ref bus) = barrier_bus {
+            if let Some((ep, op)) = bus.fetch_op(local_barrier_epoch) {
+                apply_relay_barrier_op(worker_id, op, &mut runtime, &mut defaults);
+                local_barrier_epoch = ep;
+                bus.ack_worker(ep);
+            }
         }
 
         if let Some(ref hot_path) = hot_config_path {

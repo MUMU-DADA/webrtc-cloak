@@ -4,6 +4,7 @@
 //! - 开启后（Linux，`2..=64`）：单次系统调用收发多包，大幅削减虚拟化 KVM/老架构 CPU 的
 //!   KPTI/MDS 系统调用切换与 VM-exit 开销；非 Linux 平台自动平滑回退为单包收发。
 
+use crate::constants::is_transient_socket_err;
 use mio::net::UdpSocket as MioUdpSocket;
 use std::io;
 use std::net::SocketAddr;
@@ -74,6 +75,7 @@ impl UdpRecvBatch {
             m.msg_hdr.msg_iovlen = 1 as _;
             self.hdrs[i] = m;
         }
+        let mut transient_errs = 0u8;
         loop {
             let ret = unsafe {
                 libc::recvmmsg(
@@ -86,7 +88,8 @@ impl UdpRecvBatch {
             };
             if ret < 0 {
                 let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
+                if is_transient_socket_err(&err) && transient_errs < 64 {
+                    transient_errs += 1;
                     continue;
                 }
                 return Err(err);
@@ -108,10 +111,21 @@ impl UdpRecvBatch {
 
     #[cfg(not(target_os = "linux"))]
     pub fn recv_connected(&mut self, sock: &MioUdpSocket) -> io::Result<usize> {
-        let n = sock.recv(&mut self.bufs[..self.slot_len])?;
-        self.lens[0] = n;
-        self.peers[0] = None;
-        Ok(1)
+        let mut transient_errs = 0u8;
+        loop {
+            match sock.recv(&mut self.bufs[..self.slot_len]) {
+                Ok(n) => {
+                    self.lens[0] = n;
+                    self.peers[0] = None;
+                    return Ok(1);
+                }
+                Err(err) if is_transient_socket_err(&err) && transient_errs < 64 => {
+                    transient_errs += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     /// 从未连接的监听 UDP 套接字批量收包并解析每包来源地址（IPv4/IPv6）。
@@ -130,6 +144,7 @@ impl UdpRecvBatch {
             m.msg_hdr.msg_iovlen = 1 as _;
             self.hdrs[i] = m;
         }
+        let mut transient_errs = 0u8;
         loop {
             let ret = unsafe {
                 libc::recvmmsg(
@@ -142,7 +157,8 @@ impl UdpRecvBatch {
             };
             if ret < 0 {
                 let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
+                if is_transient_socket_err(&err) && transient_errs < 64 {
+                    transient_errs += 1;
                     continue;
                 }
                 return Err(err);
@@ -167,10 +183,21 @@ impl UdpRecvBatch {
 
     #[cfg(not(target_os = "linux"))]
     pub fn recv_from(&mut self, sock: &MioUdpSocket) -> io::Result<usize> {
-        let (n, peer) = sock.recv_from(&mut self.bufs[..self.slot_len])?;
-        self.lens[0] = n;
-        self.peers[0] = Some(peer);
-        Ok(1)
+        let mut transient_errs = 0u8;
+        loop {
+            match sock.recv_from(&mut self.bufs[..self.slot_len]) {
+                Ok((n, peer)) => {
+                    self.lens[0] = n;
+                    self.peers[0] = Some(peer);
+                    return Ok(1);
+                }
+                Err(err) if is_transient_socket_err(&err) && transient_errs < 64 => {
+                    transient_errs += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 }
 

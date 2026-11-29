@@ -11,18 +11,18 @@ use super::{
     RECENT_ROTATION_DAMP_SECS, TRICKLE_WINDOW_5MIN_SECS,
 };
 use crate::constants::{
-    CLOSING_DRAIN_MS, CTRL_FRAME_BUF_LEN, DTLS_READY_ALERT_ONLY_GRACE_SECS, HANDOVER_OP_ACK,
-    HANDOVER_OP_REQ, HANDOVER_PROOF_LEN, MAX_DTLS_RESETS, MAX_INNER_UDP_LEN,
-    PATH_CHALLENGE_OP_CONFIRM, PATH_CHALLENGE_OP_REQ, PATH_CHALLENGE_OP_RESP,
-    PATH_CHALLENGE_PAYLOAD_LEN, PATH_CONFIRM_PAYLOAD_LEN, POST_BYE_CLOSING_DRAIN_MS,
-    REV_OP_FLOW_CLOSE, REV_OP_HELLO_ACK, SRTP_HANDOVER_MAGIC, SRTP_PATH_CHALLENGE_MAGIC,
-    STUN_BINDING_SUCCESS, TRICKLE_WINDOW_15S_SECS,
+    is_transient_socket_err, CLOSING_DRAIN_MS, CTRL_FRAME_BUF_LEN,
+    DTLS_READY_ALERT_ONLY_GRACE_SECS, HANDOVER_OP_ACK, HANDOVER_OP_REQ, HANDOVER_PROOF_LEN,
+    MAX_DTLS_RESETS, MAX_INNER_UDP_LEN, PATH_CHALLENGE_OP_CONFIRM, PATH_CHALLENGE_OP_REQ,
+    PATH_CHALLENGE_OP_RESP, PATH_CHALLENGE_PAYLOAD_LEN, PATH_CONFIRM_PAYLOAD_LEN,
+    POST_BYE_CLOSING_DRAIN_MS, REV_OP_FLOW_CLOSE, REV_OP_HELLO_ACK, SRTP_HANDOVER_MAGIC,
+    SRTP_PATH_CHALLENGE_MAGIC, STUN_BINDING_SUCCESS, TRICKLE_WINDOW_15S_SECS,
 };
 use crate::protocol::{
     combine_session_key, compute_handover_proof, demux_rfc7983, derive_ice_migration_key,
     derive_stun_material, extract_dtls_server_hello_suite, jitter_duration_ms, new_dtls_instance,
-    parse_stun_with_key, rand_duration_range_ms, resolve_srtp_suite, validate_dtls_datagram,
-    PacketKind, RollingByteWindow, SrtpCloakCipher, SrtpFrame,
+    parse_stun_success_dual_key, rand_duration_range_ms, resolve_srtp_suite,
+    validate_dtls_datagram, PacketKind, RollingByteWindow, SrtpCloakCipher, SrtpFrame,
 };
 use crate::udp_batch::UdpSendBatch;
 use mio::Token;
@@ -66,7 +66,7 @@ fn deliver_client_downlink_single(
         Some(ClientDownlink::Relay(ingress)) => {
             ingress.deliver_downlink_single(client_addr, payload, now)
         }
-        Some(ClientDownlink::ReverseAgent(_)) => false,
+        Some(ClientDownlink::ReverseAgent(_)) | Some(ClientDownlink::Trunk(_)) => false,
         #[cfg(feature = "embedded-proxy")]
         Some(ClientDownlink::Proxy(engine)) => {
             engine.on_tunnel_datagram(payload);
@@ -106,7 +106,7 @@ fn flush_client_downlink_batch(
             }
             (sp, sb)
         }
-        Some(ClientDownlink::ReverseAgent(_)) => {
+        Some(ClientDownlink::ReverseAgent(_)) | Some(ClientDownlink::Trunk(_)) => {
             tx_batch.clear();
             (0, 0)
         }
@@ -167,10 +167,18 @@ impl ClientWorker {
         let Some(listen_sock) = self.listen_sock.take() else {
             return;
         };
+        let mut transient_errs = 0u8;
         loop {
             let (n, client_addr) = match listen_sock.recv_from(&mut self.rbuf) {
-                Ok(v) => v,
+                Ok(v) => {
+                    transient_errs = 0;
+                    v
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if is_transient_socket_err(&e) && transient_errs < 64 => {
+                    transient_errs += 1;
+                    continue;
+                }
                 Err(_) => break,
             };
             self.dispatch_listen_packet(n, client_addr, now);
@@ -303,6 +311,7 @@ impl ClientWorker {
                 Some(HandshakeState::Closing(_) | HandshakeState::DrainingBeforeBye(_))
             ) {
                 self.token_by_client.remove(&client_addr);
+                self.bump_non_mbb_epoch();
             }
         }
 
@@ -430,10 +439,18 @@ impl ClientWorker {
             // V4 silent receive-only drain for old socket after 1-RTT ICE migration:
             // still delivers trailing authenticated downlink SRTP with zero WAN TX (zero ICMP bounce!).
             let owner_tok = drain.owner_tok;
+            let mut transient_errs = 0u8;
             loop {
                 let n = match drain.sock.recv(&mut self.rbuf) {
-                    Ok(n) => n,
+                    Ok(n) => {
+                        transient_errs = 0;
+                        n
+                    }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if is_transient_socket_err(&e) && transient_errs < 64 => {
+                        transient_errs += 1;
+                        continue;
+                    }
                     Err(_) => break,
                 };
                 let pkt = &self.rbuf[..n];
@@ -457,19 +474,36 @@ impl ClientWorker {
                                         }
                                     }
                                     Some(SrtpFrame::ReverseData { flow_id, len }) => {
-                                        if let Some(ClientDownlink::ReverseAgent(mux)) =
-                                            downlink.as_mut()
+                                        let delivered = match downlink.as_mut() {
+                                            Some(ClientDownlink::ReverseAgent(mux)) => mux
+                                                .deliver_to_backend(
+                                                    flow_id,
+                                                    &self.wbuf[..len],
+                                                    now,
+                                                ),
+                                            Some(ClientDownlink::Trunk(sink)) => sink
+                                                .on_trunk_data(
+                                                    owner_tok,
+                                                    flow_id,
+                                                    &self.wbuf[..len],
+                                                    now,
+                                                ),
+                                            _ => false,
+                                        };
+                                        if delivered {
+                                            owner.rx_pkts += 1;
+                                            owner.rx_bytes += len as u64;
+                                            owner.last_auth_dl_rx = now;
+                                            owner.tx_pkts_since_dl_rx = 0;
+                                        }
+                                    }
+                                    Some(SrtpFrame::ReverseCtrl(pn)) => {
+                                        owner.rx_pkts += 1;
+                                        owner.last_auth_dl_rx = now;
+                                        owner.tx_pkts_since_dl_rx = 0;
+                                        if let Some(ClientDownlink::Trunk(sink)) = downlink.as_mut()
                                         {
-                                            if mux.deliver_to_backend(
-                                                flow_id,
-                                                &self.wbuf[..len],
-                                                now,
-                                            ) {
-                                                owner.rx_pkts += 1;
-                                                owner.rx_bytes += len as u64;
-                                                owner.last_auth_dl_rx = now;
-                                                owner.tx_pkts_since_dl_rx = 0;
-                                            }
+                                            sink.on_trunk_ctrl(owner_tok, &self.wbuf[..pn], now);
                                         }
                                     }
                                     _ => {}
@@ -533,14 +567,22 @@ impl ClientWorker {
             return;
         }
         let mut ka_sample: Option<(f64, u8)> = None;
+        let mut transient_errs = 0u8;
         loop {
             let n = {
                 let Some(sess) = self.sessions_by_token.get(&tok) else {
                     break;
                 };
                 match sess.upstream.recv(&mut self.rbuf) {
-                    Ok(n) => n,
+                    Ok(n) => {
+                        transient_errs = 0;
+                        n
+                    }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if is_transient_socket_err(&e) && transient_errs < 64 => {
+                        transient_errs += 1;
+                        continue;
+                    }
                     Err(_) => break,
                 }
             };
@@ -698,12 +740,14 @@ impl ClientWorker {
                             }
                         }
                         Some(SrtpFrame::ReverseData { flow_id, len }) => {
-                            let delivered = if let Some(ClientDownlink::ReverseAgent(mux)) =
-                                downlink.as_mut()
-                            {
-                                mux.deliver_to_backend(flow_id, &self.wbuf[..len], now)
-                            } else {
-                                false
+                            let delivered = match downlink.as_mut() {
+                                Some(ClientDownlink::ReverseAgent(mux)) => {
+                                    mux.deliver_to_backend(flow_id, &self.wbuf[..len], now)
+                                }
+                                Some(ClientDownlink::Trunk(sink)) => {
+                                    sink.on_trunk_data(tok, flow_id, &self.wbuf[..len], now)
+                                }
+                                _ => false,
                             };
                             if let Some(sess) = self.sessions_by_token.get_mut(&tok) {
                                 sess.last_data_active = now;
@@ -856,11 +900,24 @@ impl ClientWorker {
                                 }
                             }
                             Some(SrtpFrame::ReverseData { flow_id, len }) => {
-                                if let Some(ClientDownlink::ReverseAgent(mux)) = downlink.as_mut() {
-                                    if mux.deliver_to_backend(flow_id, &self.wbuf[..len], now) {
-                                        sess.rx_pkts += 1;
-                                        sess.rx_bytes += len as u64;
+                                let delivered = match downlink.as_mut() {
+                                    Some(ClientDownlink::ReverseAgent(mux)) => {
+                                        mux.deliver_to_backend(flow_id, &self.wbuf[..len], now)
                                     }
+                                    Some(ClientDownlink::Trunk(sink)) => {
+                                        sink.on_trunk_data(tok, flow_id, &self.wbuf[..len], now)
+                                    }
+                                    _ => false,
+                                };
+                                if delivered {
+                                    sess.rx_pkts += 1;
+                                    sess.rx_bytes += len as u64;
+                                }
+                            }
+                            Some(SrtpFrame::ReverseCtrl(pn)) => {
+                                sess.rx_pkts += 1;
+                                if let Some(ClientDownlink::Trunk(sink)) = downlink.as_mut() {
+                                    sink.on_trunk_ctrl(tok, &self.wbuf[..pn], now);
                                 }
                             }
                             _ => {}
@@ -888,12 +945,16 @@ impl ClientWorker {
             PacketKind::Stun => {
                 if sess.state == HandshakeState::Migrating {
                     // V4 1-RTT ICE migration STUN Success signed with per-session mi_key_mig
+                    // (or relay stun_mi_key when a colored PassthroughRelay rewrites XOR-MAPPED-ADDRESS;
+                    // path migration itself STILL strictly requires end-to-end AEAD 0xFFFD challenge).
                     if let Some(mk) = sess.mi_key_mig {
-                        if let Some(parsed) = parse_stun_with_key(pkt, &self.stun_auth_psk, &mk) {
-                            if parsed.authenticated
-                                && parsed.msg_type == STUN_BINDING_SUCCESS
-                                && sess.mig_txid == Some(parsed.txid)
-                            {
+                        if let Some(parsed) = parse_stun_success_dual_key(
+                            pkt,
+                            &self.stun_auth_psk,
+                            &mk,
+                            Some(&self.stun_mi_key),
+                        ) {
+                            if sess.mig_txid == Some(parsed.txid) {
                                 // Valid STUN reply; paired 0xFFFD challenge arrives in same flight
                                 return;
                             }
@@ -902,12 +963,20 @@ impl ClientWorker {
                     sess.auth_drops += 1;
                     return;
                 }
-                let verify_key = if sess.state == HandshakeState::Ready {
-                    sess.mi_key_mig.as_ref().unwrap_or(&self.stun_mi_key)
+                let (verify_key, relay_fallback_key) = if sess.state == HandshakeState::Ready {
+                    (
+                        sess.mi_key_mig.as_ref().unwrap_or(&self.stun_mi_key),
+                        Some(&self.stun_mi_key),
+                    )
                 } else {
-                    &self.stun_mi_key
+                    (&self.stun_mi_key, None)
                 };
-                if let Some(parsed) = parse_stun_with_key(pkt, &self.stun_auth_psk, verify_key) {
+                if let Some(parsed) = parse_stun_success_dual_key(
+                    pkt,
+                    &self.stun_auth_psk,
+                    verify_key,
+                    relay_fallback_key,
+                ) {
                     if parsed.authenticated && parsed.msg_type == STUN_BINDING_SUCCESS {
                         if sess.state == HandshakeState::StunWait && parsed.txid == sess.stun_txid {
                             let rtt_ms = sess.created_at.elapsed().as_secs_f64() * 1000.0;
@@ -967,6 +1036,7 @@ impl ClientWorker {
                                 sess.active_cipher = Some(chosen);
                                 let mut c =
                                     SrtpCloakCipher::new(&final_key, s_c2s, s_s2c, true, chosen);
+                                c.set_dual_ssrc(true);
                                 c.set_wan_mtu_for(
                                     self.cfg.wan_mtu,
                                     client_outer_hdr_len(self.cfg.server_addr),
@@ -991,6 +1061,8 @@ impl ClientWorker {
                                 sess.ka_pkt.clear();
                                 sess.ka_retries = 0;
                                 sess.ka_rto_at = None;
+                                sess.ka_inflight = [([0u8; 12], None, 0); 4];
+                                sess.ka_inflight_pos = 0;
                                 sess.next_keepalive_at = now + jitter_duration_ms(self.ka_base_ms);
                                 sess.next_srtcp_at = now
                                     + rand_duration_range_ms(
@@ -1036,39 +1108,54 @@ impl ClientWorker {
                                     ),
                                 );
                             }
-                        } else if sess.state == HandshakeState::Ready
-                            && sess.ka_txid == Some(parsed.txid)
-                        {
-                            let ka_rtt = sess
-                                .ka_sent_at
-                                .map(|t| now.saturating_duration_since(t).as_secs_f64() * 1000.0)
-                                .unwrap_or(0.0);
-                            let ka_retries_before_ok = sess.ka_retries;
-                            if ka_rtt > 0.0 {
-                                *ka_sample = Some((ka_rtt, ka_retries_before_ok));
+                        } else if sess.state == HandshakeState::Ready {
+                            let matched_ka = if sess.ka_txid == Some(parsed.txid) {
+                                Some((sess.ka_sent_at, sess.ka_retries))
+                            } else {
+                                sess.ka_inflight
+                                    .iter()
+                                    .find(|(tx, sent, _)| sent.is_some() && *tx == parsed.txid)
+                                    .map(|&(_, sent, ret)| (sent, ret))
+                            };
+                            if let Some((sent_opt, ka_retries_before_ok)) = matched_ka {
+                                let ka_rtt = sent_opt
+                                    .map(|t| {
+                                        now.saturating_duration_since(t).as_secs_f64() * 1000.0
+                                    })
+                                    .unwrap_or(0.0);
+                                if ka_rtt > 0.0 {
+                                    *ka_sample = Some((ka_rtt, ka_retries_before_ok));
+                                }
+                                if let Some(ref th) = self.telemetry {
+                                    th.record_stun_ok(
+                                        ka_rtt,
+                                        ka_retries_before_ok,
+                                        parsed.xor_mapped,
+                                    );
+                                }
+                                sess.keepalives_ok += 1;
+                                sess.last_auth_dl_rx = now;
+                                sess.tx_pkts_since_dl_rx = 0;
+                                sess.ka_txid = None;
+                                sess.ka_pkt.clear();
+                                sess.ka_retries = 0;
+                                sess.ka_sent_at = None;
+                                sess.ka_rto_at = None;
+                                sess.ka_inflight = [([0u8; 12], None, 0); 4];
+                                let in_trickle = is_client_in_trickle(sess, now);
+                                sess.next_keepalive_at = now
+                                    + if in_trickle
+                                        && self.cfg.keepalive_secs >= TRICKLE_KA_ENABLE_MIN_SECS
+                                        && self.cfg.keepalive_secs < TRICKLE_KA_ENABLE_MAX_SECS
+                                    {
+                                        // Conservative trickle STUN backoff (10-14s, safely below 20-30s CGNAT & 45s server consent)
+                                        rand_duration_range_ms(TRICKLE_KA_MIN_MS, TRICKLE_KA_MAX_MS)
+                                    } else {
+                                        jitter_duration_ms(self.ka_base_ms)
+                                    };
+                            } else {
+                                sess.auth_drops += 1;
                             }
-                            if let Some(ref th) = self.telemetry {
-                                th.record_stun_ok(ka_rtt, ka_retries_before_ok, parsed.xor_mapped);
-                            }
-                            sess.keepalives_ok += 1;
-                            sess.last_auth_dl_rx = now;
-                            sess.tx_pkts_since_dl_rx = 0;
-                            sess.ka_txid = None;
-                            sess.ka_pkt.clear();
-                            sess.ka_retries = 0;
-                            sess.ka_sent_at = None;
-                            sess.ka_rto_at = None;
-                            let in_trickle = is_client_in_trickle(sess, now);
-                            sess.next_keepalive_at = now
-                                + if in_trickle
-                                    && self.cfg.keepalive_secs >= TRICKLE_KA_ENABLE_MIN_SECS
-                                    && self.cfg.keepalive_secs < TRICKLE_KA_ENABLE_MAX_SECS
-                                {
-                                    // Conservative trickle STUN backoff (10-14s, safely below 20-30s CGNAT & 45s server consent)
-                                    rand_duration_range_ms(TRICKLE_KA_MIN_MS, TRICKLE_KA_MAX_MS)
-                                } else {
-                                    jitter_duration_ms(self.ka_base_ms)
-                                };
                         }
                     } else {
                         sess.auth_drops += 1;
@@ -1257,14 +1344,21 @@ impl ClientWorker {
                                 sess.mig_echo_payload = None;
                                 sess.mig_echo_next_at = None;
                             }
-                            if let Some(ClientDownlink::ReverseAgent(mux)) = downlink.as_mut() {
-                                if mux.deliver_to_backend(flow_id, &self.wbuf[..len], now) {
-                                    sess.rx_pkts += 1;
-                                    sess.rx_bytes += len as u64;
-                                    sess.last_auth_dl_rx = now;
-                                    sess.tx_pkts_since_dl_rx = 0;
-                                    rx_ok_bytes = len as u64;
+                            let delivered = match downlink.as_mut() {
+                                Some(ClientDownlink::ReverseAgent(mux)) => {
+                                    mux.deliver_to_backend(flow_id, &self.wbuf[..len], now)
                                 }
+                                Some(ClientDownlink::Trunk(sink)) => {
+                                    sink.on_trunk_data(tok, flow_id, &self.wbuf[..len], now)
+                                }
+                                _ => false,
+                            };
+                            if delivered {
+                                sess.rx_pkts += 1;
+                                sess.rx_bytes += len as u64;
+                                sess.last_auth_dl_rx = now;
+                                sess.tx_pkts_since_dl_rx = 0;
+                                rx_ok_bytes = len as u64;
                             }
                         }
                         Some(ctrl_frame) => {
@@ -1452,6 +1546,11 @@ impl ClientWorker {
             }
             SrtpFrame::ReverseCtrl(pn) => {
                 sess.rx_pkts += 1;
+                sess.last_auth_dl_rx = now;
+                sess.tx_pkts_since_dl_rx = 0;
+                if let Some(ClientDownlink::Trunk(sink)) = downlink.as_mut() {
+                    sink.on_trunk_ctrl(tok, &self.wbuf[..pn], now);
+                }
                 if pn >= 2 && self.wbuf[0] == REV_OP_HELLO_ACK {
                     let newly_ack = !sess.rev_registered;
                     sess.rev_registered = true;
@@ -1635,6 +1734,7 @@ impl ClientWorker {
                             old_sess.ka_pkt.clear();
                             old_sess.ka_retries = 0;
                             old_sess.ka_rto_at = None;
+                            old_sess.ka_inflight = [([0u8; 12], None, 0); 4];
                             old_sess.state = HandshakeState::DrainingBeforeBye(now + bye_delay);
                         }
                     }
@@ -1647,6 +1747,7 @@ impl ClientWorker {
         for (old_tok, client_addr) in graceful_reconnects {
             if self.token_by_client.get(&client_addr) == Some(&old_tok) {
                 self.token_by_client.remove(&client_addr);
+                self.bump_non_mbb_epoch();
                 self.cancel_hunts_for_client(client_addr);
                 cancel_standby_for_client(
                     client_addr,

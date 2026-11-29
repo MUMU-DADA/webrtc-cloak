@@ -196,10 +196,18 @@ impl ReverseAgentMux {
             return;
         };
         let fid = flow.flow_id;
+        let mut transient_errs = 0u8;
         loop {
             let n = match flow.sock.recv(&mut self.rbuf) {
-                Ok(n) => n,
+                Ok(n) => {
+                    transient_errs = 0;
+                    n
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if crate::constants::is_transient_socket_err(&e) && transient_errs < 64 => {
+                    transient_errs += 1;
+                    continue;
+                }
                 Err(_) => break,
             };
             if n == 0 {

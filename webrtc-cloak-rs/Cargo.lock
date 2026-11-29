@@ -774,8 +774,6 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "bytes",
  "getrandom 0.4.3",
@@ -1217,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "webrtc-cloak"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aes",
  "aes-gcm",

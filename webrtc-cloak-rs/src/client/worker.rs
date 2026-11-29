@@ -30,6 +30,7 @@ use mio::{Events, Interest, Poll, Token};
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,9 @@ pub(crate) struct ClientWorker {
     /// True for always-on persistent tunnels (`reverse --agent`, `proxy --client`, `proxy --server --reverse`):
     /// disables idle-timeout teardown without triggering `reverse_agent` `REV_OP_HELLO` polling.
     pub(super) persistent_tunnel: bool,
+    /// When `true`, pauses proactive periodic/byte-budget MBB standby spawning during 2PC `PREPARING`
+    /// so data-plane rotation cannot collide with topology switching (passive migration stays live).
+    pub(super) freeze_proactive_mbb: Arc<AtomicBool>,
     pub(super) sessions_by_token: HashMap<Token, ClientSession>,
     pub(super) token_by_client: HashMap<SocketAddr, Token>,
     pub(super) standby_by_client: HashMap<SocketAddr, Token>,
@@ -57,9 +61,11 @@ pub(crate) struct ClientWorker {
     pub(super) hunt_fail_streak: u8,
     pub(super) best_observed_rtt_ms: Option<f64>,
     pub(super) consecutive_trial_failures: u8,
-    #[cfg(feature = "embedded-proxy")]
     pub(super) token_slot: usize,
     pub(super) next_token_id: usize,
+    /// 单调递增的非 MBB 重建纪元（仅在主会话断连、优雅 BYE 重连或 1-RTT 迁移彻底失败时递增；
+    /// 0ms MBB 交接与 1-RTT 地址迁移期间保持不变），防止高频批处理把 `false -> true` 快重连吞成无感知。
+    pub(super) non_mbb_epoch: u64,
     pub(super) cert_cache: CertCache,
     pub(super) dtls_pool: DtlsConfigPool,
     pub(super) stun_auth_psk: [u8; 32],
@@ -147,6 +153,7 @@ pub(super) fn run_client_worker(
         listen_sock: Some(listen_sock),
         reverse_agent: false,
         persistent_tunnel: false,
+        freeze_proactive_mbb: Arc::new(AtomicBool::new(false)),
         sessions_by_token: HashMap::new(),
         token_by_client: HashMap::new(),
         standby_by_client: HashMap::new(),
@@ -161,9 +168,9 @@ pub(super) fn run_client_worker(
         hunt_fail_streak: 0,
         best_observed_rtt_ms: None,
         consecutive_trial_failures: 0,
-        #[cfg(feature = "embedded-proxy")]
         token_slot: 0,
         next_token_id: 1,
+        non_mbb_epoch: 1,
         cert_cache: CertCache::new(),
         dtls_pool,
         stun_auth_psk,
@@ -273,6 +280,17 @@ impl ClientWorker {
         Self::new_embedded(worker_id, cfg, dtls_pool, poll, telemetry, true, 0)
     }
 
+    /// 绑定或更新 2PC `PREPARING` 期冻结主动 MBB 轮换的共享开关（不中断既有五元组与被动迁移）。
+    #[allow(dead_code)]
+    pub(crate) fn set_freeze_proactive_mbb_handle(&mut self, handle: Arc<AtomicBool>) {
+        self.freeze_proactive_mbb = handle;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_freeze_proactive_mbb(&self, frozen: bool) {
+        self.freeze_proactive_mbb.store(frozen, Ordering::Release);
+    }
+
     fn new_embedded(
         worker_id: usize,
         cfg: ClientConfig,
@@ -324,6 +342,7 @@ impl ClientWorker {
             listen_sock: None,
             reverse_agent: false,
             persistent_tunnel: false,
+            freeze_proactive_mbb: Arc::new(AtomicBool::new(false)),
             sessions_by_token: HashMap::new(),
             token_by_client: HashMap::new(),
             standby_by_client: HashMap::new(),
@@ -338,9 +357,9 @@ impl ClientWorker {
             hunt_fail_streak: 0,
             best_observed_rtt_ms: None,
             consecutive_trial_failures: 0,
-            #[cfg(feature = "embedded-proxy")]
             token_slot,
             next_token_id: slot_start,
+            non_mbb_epoch: 1,
             cert_cache: CertCache::new(),
             dtls_pool,
             stun_auth_psk,
@@ -370,6 +389,33 @@ impl ClientWorker {
             let _ = worker.start_lane_hunt(HuntPurpose::PreWarm, now, VecDeque::new(), 0);
         }
         worker
+    }
+
+    #[inline]
+    pub(super) fn bump_non_mbb_epoch(&mut self) {
+        self.non_mbb_epoch = self.non_mbb_epoch.wrapping_add(1).max(1);
+    }
+
+    #[cfg_attr(not(feature = "embedded-proxy"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn non_mbb_epoch(&self) -> u64 {
+        self.non_mbb_epoch
+    }
+
+    /// 返回指定隧道键是否处于「已就绪」或「1-RTT 地址迁移飞行中」的逻辑存活态：
+    /// 供内层 QUIC 判定外层会话是否仍然保活（1-RTT 迁移保持原服务端会话与端口，绝不应误拆内层 QUIC！）。
+    #[cfg_attr(not(feature = "embedded-proxy"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn has_live_or_migrating_tunnel(&self, client_addr: SocketAddr) -> bool {
+        if self.pending_reconnects.contains_key(&client_addr) {
+            return false;
+        }
+        let Some(&tok) = self.token_by_client.get(&client_addr) else {
+            return false;
+        };
+        self.sessions_by_token
+            .get(&tok)
+            .is_some_and(|s| matches!(s.state, HandshakeState::Ready | HandshakeState::Migrating))
     }
 
     #[inline]
@@ -588,13 +634,107 @@ impl ClientWorker {
         w
     }
 
-    #[cfg(feature = "embedded-proxy")]
-    #[inline]
-    pub(crate) fn token_slot(&self) -> usize {
-        self.token_slot
+    pub(crate) fn new_for_trunk_slot(
+        worker_id: usize,
+        cfg: ClientConfig,
+        dtls_pool: DtlsConfigPool,
+        poll: SharedPoll,
+        tunnel_key: SocketAddr,
+        token_slot: usize,
+    ) -> Self {
+        let mut w = Self::new_embedded(worker_id, cfg, dtls_pool, poll, None, false, token_slot);
+        w.persistent_tunnel = true;
+        w.ensure_persistent_tunnel(tunnel_key, Instant::now());
+        w
     }
 
-    #[cfg(feature = "embedded-proxy")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_event_trunk(
+        &mut self,
+        tok: Token,
+        sink: &mut dyn crate::trunk::TrunkFrameSink,
+        now: Instant,
+        standby_ready: &mut Vec<(Token, SocketAddr)>,
+        standby_promoted: &mut Vec<(Token, SocketAddr)>,
+        graceful_reconnects: &mut Vec<(Token, SocketAddr)>,
+    ) {
+        if self.old_path_drains.contains_key(&tok) {
+            self.handle_old_path_drain_with(
+                tok,
+                now,
+                graceful_reconnects,
+                Some(ClientDownlink::Trunk(sink)),
+            );
+        } else if !self.hunt_tok_to_id.is_empty() && self.hunt_tok_to_id.contains_key(&tok) {
+            self.handle_hunt_readable(tok, now, standby_ready);
+        } else {
+            self.handle_upstream_readable_with(
+                tok,
+                now,
+                standby_ready,
+                standby_promoted,
+                graceful_reconnects,
+                Some(ClientDownlink::Trunk(sink)),
+            );
+        }
+    }
+
+    #[cfg_attr(not(feature = "embedded-proxy"), allow(dead_code))]
+    pub(crate) fn send_reverse_ctrl_single(
+        &mut self,
+        tunnel_key: SocketAddr,
+        payload: &[u8],
+        now: Instant,
+    ) -> bool {
+        if payload.is_empty() || payload.len() > 1200 {
+            return false;
+        }
+        let Some(&tok) = self.token_by_client.get(&tunnel_key) else {
+            return false;
+        };
+        let Some(sess) = self.sessions_by_token.get_mut(&tok) else {
+            return false;
+        };
+        if sess.state != HandshakeState::Ready {
+            return false;
+        }
+        let mut cbuf = [0u8; crate::constants::PROBE_IO_BUF_LEN];
+        if let Some(ref mut cipher) = sess.cipher {
+            sess.last_data_active = now;
+            if let Some(wn) = cipher.wrap_reverse_ctrl_into(payload, &mut cbuf) {
+                if sess.upstream.send(&cbuf[..wn]).is_ok() {
+                    sess.tx_pkts += 1;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn process_timers_for_trunk(
+        &mut self,
+        now: Instant,
+        standby_ready: &mut Vec<(Token, SocketAddr)>,
+        standby_promoted: &mut Vec<(Token, SocketAddr)>,
+        graceful_reconnects: &mut Vec<(Token, SocketAddr)>,
+    ) -> Duration {
+        let (wait, sr, sp) = self.process_timers(now);
+        standby_ready.extend(sr);
+        standby_promoted.extend(sp);
+        let _ = graceful_reconnects;
+        wait
+    }
+
+    pub(crate) fn process_post_events_pub(
+        &mut self,
+        now: Instant,
+        standby_ready: Vec<(Token, SocketAddr)>,
+        standby_promoted: Vec<(Token, SocketAddr)>,
+        graceful_reconnects: Vec<(Token, SocketAddr)>,
+    ) {
+        self.process_post_events(now, standby_ready, standby_promoted, graceful_reconnects);
+    }
+
     #[inline]
     pub(crate) fn owns_token(&self, tok: Token) -> bool {
         let start = if self.token_slot == 0 {
@@ -607,11 +747,16 @@ impl ClientWorker {
     }
 
     #[cfg(feature = "embedded-proxy")]
+    #[inline]
+    pub(crate) fn token_slot(&self) -> usize {
+        self.token_slot
+    }
+
+    #[cfg(feature = "embedded-proxy")]
     pub(crate) fn config(&self) -> &ClientConfig {
         &self.cfg
     }
 
-    #[cfg(feature = "embedded-proxy")]
     pub(crate) fn ensure_persistent_tunnel(&mut self, tunnel_key: SocketAddr, now: Instant) {
         self.ensure_reverse_tunnel(tunnel_key, now);
     }
@@ -731,7 +876,7 @@ impl ClientWorker {
         sess.last_data_active = now;
         sess.cipher
             .as_mut()?
-            .wrap_reverse_data_into(flow_id, plaintext, slot)
+            .wrap_reverse_data_into_at(flow_id, plaintext, slot, now)
     }
 
     #[inline]
@@ -799,6 +944,7 @@ impl ClientWorker {
             now,
         );
         if let Some(tok) = self.token_by_client.remove(&client_addr) {
+            self.bump_non_mbb_epoch();
             if let Some(sess) = self.sessions_by_token.get_mut(&tok) {
                 schedule_async_teardown_client(sess, now);
                 sess.state =

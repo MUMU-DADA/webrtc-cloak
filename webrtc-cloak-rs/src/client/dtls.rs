@@ -2,13 +2,14 @@
 
 use super::lane_hunt::client_outer_hdr_len;
 use super::{
-    alloc_token, log, make_udp_socket, record_client_media_bytes, schedule_mbb_timers,
-    ClientConfig, ClientSession, HandshakeState, CLIENT_SRTCP_INIT_MAX_MS,
-    CLIENT_SRTCP_INIT_MIN_MS, MAX_DRAINING_SESSIONS, TRICKLE_WINDOW_5MIN_SECS,
+    alloc_token_unused, log, make_udp_socket, record_client_media_bytes, schedule_mbb_timers,
+    ClientConfig, ClientSession, HandshakeState, CLIENT_IDLE_DTX_MAX_MS, CLIENT_IDLE_DTX_MIN_MS,
+    CLIENT_SRTCP_INIT_MAX_MS, CLIENT_SRTCP_INIT_MIN_MS, MAX_DRAINING_SESSIONS,
+    TRICKLE_WINDOW_5MIN_SECS,
 };
 use crate::constants::{
     unspecified_addr_for, SharedPoll, DTLS_CT_HANDSHAKE, DTLS_HS_CLIENT_HELLO,
-    DTLS_PLAINTEXT_HDR_LEN, SOCK_BUF_8MIB, TRICKLE_WINDOW_15S_SECS,
+    DTLS_PLAINTEXT_HDR_LEN, SOCK_BUF_16MIB, TRICKLE_WINDOW_15S_SECS,
 };
 use crate::protocol::{
     build_ice_stun_request, combine_session_key, derive_ice_migration_key,
@@ -130,6 +131,8 @@ pub(super) fn drain_client_dtls(
             sess.ka_pkt.clear();
             sess.ka_retries = 0;
             sess.ka_rto_at = None;
+            sess.ka_inflight = [([0u8; 12], None, 0); 4];
+            sess.ka_inflight_pos = 0;
             sess.next_keepalive_at = now + jitter_duration_ms(cfg.keepalive_secs * 1000);
             sess.next_srtcp_at =
                 now + rand_duration_range_ms(CLIENT_SRTCP_INIT_MIN_MS, CLIENT_SRTCP_INIT_MAX_MS);
@@ -322,7 +325,7 @@ pub(super) fn spawn_client_session(
     }
 
     let bind_any = unspecified_addr_for(cfg.server_addr);
-    let mut up = match make_udp_socket(bind_any, Some(cfg.server_addr), false, SOCK_BUF_8MIB) {
+    let mut up = match make_udp_socket(bind_any, Some(cfg.server_addr), false, SOCK_BUF_16MIB) {
         Ok(s) => s,
         Err(e) => {
             log(worker_id, &format!("upstream socket error: {}", e));
@@ -330,7 +333,7 @@ pub(super) fn spawn_client_session(
         }
     };
     let local_port = up.local_addr().map(|a| a.port()).unwrap_or(0);
-    let tok = alloc_token(next_token_id);
+    let tok = alloc_token_unused(next_token_id, |t| sessions_by_token.contains_key(&t));
     if poll
         .registry()
         .register(&mut up, tok, Interest::READABLE)
@@ -379,6 +382,7 @@ pub(super) fn spawn_client_session(
         next_keepalive_at: now + jitter_duration_ms(ka_base_ms),
         next_srtcp_at: now
             + rand_duration_range_ms(CLIENT_SRTCP_INIT_MIN_MS, CLIENT_SRTCP_INIT_MAX_MS),
+        next_dtx_at: now + rand_duration_range_ms(CLIENT_IDLE_DTX_MIN_MS, CLIENT_IDLE_DTX_MAX_MS),
         pending_close_notify_at: None,
         dtls_next_timeout: None,
         is_standby,
@@ -413,6 +417,8 @@ pub(super) fn spawn_client_session(
         ka_max_retries,
         ka_rto_at: None,
         ka_sent_at: None,
+        ka_inflight: [([0u8; 12], None, 0); 4],
+        ka_inflight_pos: 0,
         mig_txid: None,
         mig_retries: 0,
         mig_retry_at: None,
@@ -521,6 +527,7 @@ pub(super) fn build_session_after_stun(
         next_keepalive_at: now + jitter_duration_ms(ka_base_ms),
         next_srtcp_at: now
             + rand_duration_range_ms(CLIENT_SRTCP_INIT_MIN_MS, CLIENT_SRTCP_INIT_MAX_MS),
+        next_dtx_at: now + rand_duration_range_ms(CLIENT_IDLE_DTX_MIN_MS, CLIENT_IDLE_DTX_MAX_MS),
         pending_close_notify_at: None,
         dtls_next_timeout: None,
         is_standby,
@@ -555,6 +562,8 @@ pub(super) fn build_session_after_stun(
         ka_max_retries,
         ka_rto_at: None,
         ka_sent_at: None,
+        ka_inflight: [([0u8; 12], None, 0); 4],
+        ka_inflight_pos: 0,
         mig_txid: None,
         mig_retries: 0,
         mig_retry_at: None,

@@ -212,10 +212,18 @@ impl ReverseEntryHub {
             self.handle_expose_readable_batched(server, now);
             return;
         }
+        let mut transient_errs = 0u8;
         loop {
             let (n, peer_addr) = match self.expose_sock.recv_from(&mut self.rbuf) {
-                Ok(v) => v,
+                Ok(v) => {
+                    transient_errs = 0;
+                    v
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if crate::constants::is_transient_socket_err(&e) && transient_errs < 64 => {
+                    transient_errs += 1;
+                    continue;
+                }
                 Err(_) => break,
             };
             if n == 0 {

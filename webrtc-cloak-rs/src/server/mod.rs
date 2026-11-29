@@ -11,7 +11,8 @@ use self::worker::run_server_worker;
 pub(crate) use self::worker::ServerWorker;
 pub(crate) use self::worker_io::RelayPassthroughPolicy;
 use crate::constants::{
-    outer_udp_hdr_len, unspecified_addr_for, SharedPoll, SOCK_BUF_4MIB, TRICKLE_RATE_15S_BYTES,
+    outer_udp_hdr_len, unspecified_addr_for, SharedPoll, PASSTHROUGH_TOK_BASE, SOCK_BUF_4MIB,
+    TRICKLE_RATE_15S_BYTES,
 };
 use crate::protocol::{
     build_dimpl_config_pool_for, detect_cpu_accel, rand_duration_range_ms, CipherPref, CipherSuite,
@@ -48,10 +49,10 @@ pub(super) const MAX_FORWARD_HOPS: u8 = 4;
 pub(super) const SERVER_SRTCP_INIT_MIN_MS: u64 = 300;
 /// 服务端进入 Ready 后首条 SRTCP 心跳的最大延迟（毫秒）。
 pub(super) const SERVER_SRTCP_INIT_MAX_MS: u64 = 750;
-/// 服务端活跃媒体传输期 SRTCP 最小发送间隔（毫秒）。
-pub(super) const SERVER_SRTCP_ACTIVE_MIN_MS: u64 = 950;
+/// 服务端活跃媒体传输期 SRTCP 最小发送间隔（毫秒，对齐真实浏览器 WebRTC TWCC 反馈频率）。
+pub(super) const SERVER_SRTCP_ACTIVE_MIN_MS: u64 = 120;
 /// 服务端活跃媒体传输期 SRTCP 最大发送间隔（毫秒）。
-pub(super) const SERVER_SRTCP_ACTIVE_MAX_MS: u64 = 1950;
+pub(super) const SERVER_SRTCP_ACTIVE_MAX_MS: u64 = 300;
 /// `--wire-audit-file` 单次运行最多落盘的外层抓包记录条数。
 const WIRE_AUDIT_MAX_PACKETS: usize = 128;
 
@@ -81,13 +82,24 @@ impl WireAudit {
 }
 
 #[inline]
-pub(super) fn alloc_token(next_id: &mut usize) -> Token {
-    let tok = Token(*next_id);
-    *next_id = next_id.wrapping_add(1);
-    if *next_id == 0 || *next_id == usize::MAX {
-        *next_id = 1;
+pub(super) fn alloc_token_unused<V1, V2>(
+    next_id: &mut usize,
+    map1: &HashMap<Token, V1>,
+    map2: &HashMap<Token, V2>,
+) -> Token {
+    loop {
+        if *next_id == 0 || *next_id >= PASSTHROUGH_TOK_BASE {
+            *next_id = 1;
+        }
+        let tok = Token(*next_id);
+        *next_id = next_id.wrapping_add(1);
+        if *next_id == 0 || *next_id >= PASSTHROUGH_TOK_BASE {
+            *next_id = 1;
+        }
+        if !map1.contains_key(&tok) && !map2.contains_key(&tok) {
+            return tok;
+        }
     }
-    tok
 }
 
 #[derive(Clone)]
@@ -127,6 +139,7 @@ pub(crate) enum ServerHook<'a> {
     Relay(&'a mut crate::relay::RelayEgress),
     RelayReversePeer(&'a mut ServerWorker),
     ReverseEntry(&'a mut crate::reverse::ReverseEntryHub),
+    Trunk(&'a mut dyn crate::trunk::TrunkFrameSink),
     #[cfg(feature = "embedded-proxy")]
     Proxy(&'a mut crate::proxy::ProxyServerEngine),
     #[cfg(feature = "embedded-proxy")]
@@ -266,6 +279,9 @@ pub(crate) fn make_udp_socket(
         Type::DGRAM,
         Some(Protocol::UDP),
     )?;
+    if bind_addr.is_ipv6() && connect_to.is_none() {
+        let _ = sock.set_only_v6(false);
+    }
     let _ = sock.set_reuse_address(true);
     #[cfg(unix)]
     if reuse_port {

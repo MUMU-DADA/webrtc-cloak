@@ -3,19 +3,19 @@
 use super::dtls::{build_session_after_stun, schedule_async_teardown_client, spawn_client_session};
 use super::worker::ClientWorker;
 use super::{
-    alloc_token, cancel_standby_for_client, log, make_udp_socket, record_client_media_bytes,
-    schedule_mbb_timers, HandshakeState, OldPathDrain, PendingReconnect,
-    CLIENT_MIG_ECHO_INTERVAL_MS, KA_MAX_RETRIES, KA_MAX_RETRIES_DAMPED, MAX_DRAINING_SESSIONS,
+    alloc_token_unused, cancel_standby_for_client, log, make_udp_socket, record_client_media_bytes,
+    schedule_mbb_timers, HandshakeState, OldPathDrain, PendingReconnect, KA_MAX_RETRIES,
+    KA_MAX_RETRIES_DAMPED, MAX_DRAINING_SESSIONS,
 };
 use crate::constants::{
-    outer_udp_hdr_len, unspecified_addr_for, BLACKHOLE_DRAIN_SECS, CLOSING_DRAIN_MS,
-    CTRL_FRAME_BUF_LEN, PATH_CHALLENGE_OP_REQ, PATH_CHALLENGE_OP_RESP, PATH_CHALLENGE_PAYLOAD_LEN,
-    POST_BYE_CLOSING_DRAIN_MS, SOCK_BUF_8MIB, SRTP_PATH_CHALLENGE_MAGIC, STUN_BINDING_SUCCESS,
-    WORKER_MIN_FAST_WAIT_MS,
+    is_transient_socket_err, outer_udp_hdr_len, unspecified_addr_for, BLACKHOLE_DRAIN_SECS,
+    CLOSING_DRAIN_MS, CTRL_FRAME_BUF_LEN, PATH_CHALLENGE_OP_REQ, PATH_CHALLENGE_OP_RESP,
+    PATH_CHALLENGE_PAYLOAD_LEN, POST_BYE_CLOSING_DRAIN_MS, SOCK_BUF_16MIB,
+    SRTP_PATH_CHALLENGE_MAGIC, WORKER_MIN_FAST_WAIT_MS,
 };
 use crate::protocol::{
     build_ice_stun_request_with_key, demux_rfc7983, jitter_duration_ms, make_fresh_stun_txid,
-    parse_stun_with_key, rand_duration_range_ms, PacketKind, SessionIceParams, SrtpFrame,
+    parse_stun_success_dual_key, rand_duration_range_ms, PacketKind, SessionIceParams, SrtpFrame,
 };
 use mio::net::UdpSocket as MioUdpSocket;
 use mio::{Interest, Token};
@@ -25,7 +25,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 /// 每轮抽卡探测的默认并行候选端口数。
-pub const DEFAULT_LANE_PROBES: usize = 4;
+pub const DEFAULT_LANE_PROBES: usize = 3;
 /// 每轮抽卡允许的候选端口数下限。
 pub const MIN_LANE_PROBES: usize = 2;
 /// 每轮抽卡允许的候选端口数上限。
@@ -48,10 +48,8 @@ const LANE_PROBE_STAGGER_MIN_MS: u64 = 16;
 const LANE_PROBE_STAGGER_MAX_MS: u64 = 58;
 /// 失联/黑洞期抽卡失败指数退避上限（毫秒，防止演变为高频 UDP 端口扫描风暴）。
 const HUNT_FAIL_BACKOFF_MAX_MS: u64 = 60_000;
-/// 自动阈值冷启动校准默认最少采样轮次（跨越至少 2 轮取全局最低 RTT，彻底避免硬编码 ms 阈值与单轮抽黑）。
+/// 自动阈值冷启动在首轮丢包时的最大采样轮次上限。
 const LANE_COLD_CALIBRATION_ROUNDS: usize = 2;
-/// 冷启动自动校准期望的最小独立端口探测总数（`probes` 较小时自动补足到最多 3 轮）。
-const LANE_COLD_MIN_PROBES: usize = 6;
 /// 成熟已确认活跃信道连续多少次综合评分退化后触发后台 MBB 重抽。
 const LANE_DEGRADE_CONSECUTIVE: u8 = 3;
 /// 新切换/刚采用信道的试用确认期（Canary）连续多少次退化即快速淘汰重抽。
@@ -68,8 +66,8 @@ const LANE_SUBOPT_MIN_WINDOWS: u16 = 6;
 const LANE_SUBOPT_COOLDOWN_MULT: u64 = 3;
 /// 活跃信道 RTT EWMA 新样本权重。
 const LANE_RTT_EWMA_ALPHA: f64 = 0.35;
-/// 数据面下行丢包率评估所需的最小已稳定预期包数（低流量时跨保活周期累加直至达标）。
-const LANE_DATA_LOSS_MIN_PKTS: u64 = 24;
+/// 数据面下行丢包率评估所需的最小已稳定预期包数（提高至 64 包并免疫单包乱序尾损，根治压测后低流量残留 1/27=3.7% 误报）。
+const LANE_DATA_LOSS_MIN_PKTS: u64 = 64;
 /// 数据面下行丢包率 EWMA 新样本权重（偏敏捷，及时捕捉突发限速/拥塞丢包）。
 const LANE_DATA_LOSS_EWMA_ALPHA: f64 = 0.60;
 /// 静默无下行数据面窗口内，历史数据面丢包率的平滑衰减系数。
@@ -111,8 +109,6 @@ const LANE_ROUND_TIMEOUT_MAX_MS: u64 = 1200;
 /// 预热抽卡失败后的初始重试间隔（毫秒）与空闲重热延迟（毫秒）。
 const PREWARM_FAIL_RETRY_MS: u64 = 3_000;
 const PREWARM_IDLE_REARM_MS: u64 = 1_500;
-/// 1-RTT 迁移成功后 `0xFFFD` 响应的补发次数（与 `worker_io::CLIENT_MIG_ECHO_COUNT` 对齐）。
-const MIG_ECHO_COUNT: u8 = 3;
 
 /// 跨地域无量纲综合信道评分（`0.0..=100.0`，越高越好）。
 /// 融合相对延迟倍率、真实数据面/STUN 有效丢包率与归一化抖动，在 5ms 局域网到 250ms 跨洲链路上通用一致。
@@ -372,15 +368,42 @@ impl ClientWorker {
         }
     }
 
-    fn abort_hunt(&mut self, hunt_id: usize) {
-        if let Some(mut hunt) = self.lane_hunts.remove(&hunt_id) {
-            for mut c in hunt.candidates.drain(..) {
-                self.hunt_tok_to_id.remove(&c.tok);
-                let _ = self.poll.registry().deregister(&mut c.sock);
+    /// 退役落选或中止的候选套接字：若探针已发出但回包仍在途（`sent_at.is_some() && !is_ready`），
+    /// 移入 `old_path_drains` 静默排空 850ms，100% 杜绝迟到 STUN/SRTP 回包触发内核公网 `ICMP Port Unreachable`。
+    fn retire_hunt_candidate(&mut self, mut c: HuntCandidate, is_migrate: bool, now: Instant) {
+        self.hunt_tok_to_id.remove(&c.tok);
+        if c.sent_at.is_some() && !c.is_ready(is_migrate) {
+            if self.old_path_drains.len() >= MAX_DRAINING_SESSIONS {
+                if let Some((&oldest_t, _)) =
+                    self.old_path_drains.iter().min_by_key(|(_, d)| d.deadline)
+                {
+                    if let Some(mut evicted) = self.old_path_drains.remove(&oldest_t) {
+                        let _ = self.poll.registry().deregister(&mut evicted.sock);
+                    }
+                }
             }
-            if let Some(mut fb) = hunt.best_fallback.take() {
-                self.hunt_tok_to_id.remove(&fb.tok);
-                let _ = self.poll.registry().deregister(&mut fb.sock);
+            self.old_path_drains.insert(
+                c.tok,
+                OldPathDrain {
+                    sock: c.sock,
+                    owner_tok: Token(usize::MAX),
+                    deadline: now + Duration::from_millis(850),
+                },
+            );
+        } else {
+            let _ = self.poll.registry().deregister(&mut c.sock);
+        }
+    }
+
+    fn abort_hunt(&mut self, hunt_id: usize) {
+        let now = Instant::now();
+        if let Some(mut hunt) = self.lane_hunts.remove(&hunt_id) {
+            let is_migrate = matches!(hunt.purpose, HuntPurpose::Migrate1Rtt { .. });
+            for c in hunt.candidates.drain(..) {
+                self.retire_hunt_candidate(c, is_migrate, now);
+            }
+            if let Some(fb) = hunt.best_fallback.take() {
+                self.retire_hunt_candidate(fb, is_migrate, now);
             }
             if let HuntPurpose::MbbStandby { primary_tok, .. } = hunt.purpose {
                 if let Some(prim) = self.sessions_by_token.get_mut(&primary_tok) {
@@ -533,13 +556,23 @@ impl ClientWorker {
         let mut spawned = Vec::with_capacity(count);
         let mut cum_stagger = Duration::ZERO;
         for i in 0..count {
-            let mut sock =
-                match make_udp_socket(bind_any, Some(self.cfg.server_addr), false, SOCK_BUF_8MIB) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
+            let mut sock = match make_udp_socket(
+                bind_any,
+                Some(self.cfg.server_addr),
+                false,
+                SOCK_BUF_16MIB,
+            ) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
             let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
-            let tok = alloc_token(&mut self.next_token_id);
+            let used_spawned: Vec<Token> = spawned.iter().map(|c: &HuntCandidate| c.tok).collect();
+            let tok = alloc_token_unused(&mut self.next_token_id, |t| {
+                self.sessions_by_token.contains_key(&t)
+                    || self.old_path_drains.contains_key(&t)
+                    || self.hunt_tok_to_id.contains_key(&t)
+                    || used_spawned.contains(&t)
+            });
             if self
                 .poll
                 .registry()
@@ -758,10 +791,18 @@ impl ClientWorker {
             // 定位当前 token 对应的候选（正常在本轮 `candidates` 中；若属于 `best_fallback` 仅排空缓冲）
             let cand_idx = hunt.candidates.iter().position(|c| c.tok == tok);
             if let Some(idx) = cand_idx {
+                let mut transient_errs = 0u8;
                 loop {
                     let n = match hunt.candidates[idx].sock.recv(&mut self.rbuf) {
-                        Ok(n) => n,
+                        Ok(n) => {
+                            transient_errs = 0;
+                            n
+                        }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) if is_transient_socket_err(&e) && transient_errs < 64 => {
+                            transient_errs += 1;
+                            continue;
+                        }
                         Err(_) => break,
                     };
                     let pkt = &self.rbuf[..n];
@@ -771,20 +812,18 @@ impl ClientWorker {
                     };
                     match demux_rfc7983(pkt) {
                         PacketKind::Stun => {
-                            let key = if is_migrate {
+                            let (key, relay_fb) = if is_migrate {
                                 match mi_key_opt {
-                                    Some(ref k) => k,
+                                    Some(ref k) => (k, Some(&self.stun_mi_key)),
                                     None => continue,
                                 }
                             } else {
-                                &self.stun_mi_key
+                                (&self.stun_mi_key, None)
                             };
-                            if let Some(parsed) = parse_stun_with_key(pkt, &self.stun_auth_psk, key)
+                            if let Some(parsed) =
+                                parse_stun_success_dual_key(pkt, &self.stun_auth_psk, key, relay_fb)
                             {
-                                if parsed.authenticated
-                                    && parsed.msg_type == STUN_BINDING_SUCCESS
-                                    && parsed.txid == cand.txid
-                                {
+                                if parsed.txid == cand.txid {
                                     if cand.rtt_ms.is_none() {
                                         cand.rtt_ms = Some(
                                             now.saturating_duration_since(sent_at).as_secs_f64()
@@ -851,11 +890,13 @@ impl ClientWorker {
         };
         let is_migrate = matches!(hunt.purpose, HuntPurpose::Migrate1Rtt { .. });
 
-        // 从本轮候选中选出最低 RTT 的就绪者，其余立即 deregister + drop（零 FD 泄漏）
+        // 从本轮候选中选出最低 RTT 的就绪者，其余移交静默引流池或立即释放（零 FD 泄漏、零 ICMP Port Unreachable）
         let mut round_rtts: Vec<String> = Vec::with_capacity(hunt.candidates.len());
+        let mut ready_in_round = 0usize;
         let mut best_round: Option<HuntCandidate> = None;
-        for mut c in hunt.candidates.drain(..) {
+        for c in hunt.candidates.drain(..) {
             if c.is_ready(is_migrate) {
+                ready_in_round += 1;
                 let rtt = c.rtt_ms.unwrap_or(f64::INFINITY);
                 round_rtts.push(format!("{}:{:.1}ms", c.local_port, rtt));
                 let replace = best_round
@@ -864,18 +905,15 @@ impl ClientWorker {
                     .map(|br| rtt < br)
                     .unwrap_or(true);
                 if replace {
-                    if let Some(mut prev) = best_round.replace(c) {
-                        self.hunt_tok_to_id.remove(&prev.tok);
-                        let _ = self.poll.registry().deregister(&mut prev.sock);
+                    if let Some(prev) = best_round.replace(c) {
+                        self.retire_hunt_candidate(prev, is_migrate, now);
                     }
                 } else {
-                    self.hunt_tok_to_id.remove(&c.tok);
-                    let _ = self.poll.registry().deregister(&mut c.sock);
+                    self.retire_hunt_candidate(c, is_migrate, now);
                 }
             } else {
                 round_rtts.push(format!("{}:timeout", c.local_port));
-                self.hunt_tok_to_id.remove(&c.tok);
-                let _ = self.poll.registry().deregister(&mut c.sock);
+                self.retire_hunt_candidate(c, is_migrate, now);
             }
         }
 
@@ -889,30 +927,20 @@ impl ClientWorker {
                 .map(|fr| br_rtt < fr)
                 .unwrap_or(true);
             if replace_fb {
-                if let Some(mut old_fb) = hunt.best_fallback.replace(br) {
-                    self.hunt_tok_to_id.remove(&old_fb.tok);
-                    let _ = self.poll.registry().deregister(&mut old_fb.sock);
+                if let Some(old_fb) = hunt.best_fallback.replace(br) {
+                    self.retire_hunt_candidate(old_fb, is_migrate, now);
                 }
             } else {
-                let mut drop_c = br;
-                self.hunt_tok_to_id.remove(&drop_c.tok);
-                let _ = self.poll.registry().deregister(&mut drop_c.sock);
+                self.retire_hunt_candidate(br, is_migrate, now);
             }
         }
 
         let eff_target = self.effective_hunt_target_rtt();
         let best_rtt = hunt.best_fallback.as_ref().and_then(|c| c.rtt_ms);
         let target_met = if hunt.cold_calibration {
-            // PreWarm 在后台异步执行，probes 较小时可补足至最多 3 轮凑够 >=6 端口；
-            // NewPrimary 有首包在等待，最多 2 轮即可避免跨洲链路首连延迟过长。
-            let desired_rounds = if hunt.purpose == HuntPurpose::PreWarm
-                && hunt.total_probed < LANE_COLD_MIN_PROBES
-            {
-                hunt.max_rounds.min(3)
-            } else {
-                hunt.max_rounds.min(LANE_COLD_CALIBRATION_ROUNDS)
-            };
-            best_rtt.is_some() && hunt.round >= desired_rounds
+            // 冷启动自动校准跨越最多 2 轮（默认 `3 * 2 = 6` 端口，较旧 24 端口降低 4x）选出全局最低 RTT 信道
+            let _ = ready_in_round;
+            best_rtt.is_some() && hunt.round >= hunt.max_rounds.min(LANE_COLD_CALIBRATION_ROUNDS)
         } else {
             match (best_rtt, eff_target) {
                 (Some(r), Some(t)) => r <= t,
@@ -1376,8 +1404,8 @@ impl ClientWorker {
             sess.mig_txid = None;
             sess.mig_retry_at = None;
             sess.mig_echo_payload = Some(resp_payload.to_vec());
-            sess.mig_echo_next_at = Some(now + Duration::from_millis(CLIENT_MIG_ECHO_INTERVAL_MS));
-            sess.mig_echo_left = MIG_ECHO_COUNT;
+            sess.mig_echo_next_at = Some(now + rand_duration_range_ms(160, 340));
+            sess.mig_echo_left = 1;
             sess.next_keepalive_at = now + jitter_duration_ms(self.ka_base_ms);
             if flushed_bytes > 0 {
                 record_client_media_bytes(sess, &self.cfg, self.ka_base_ms, now, flushed_bytes);
@@ -1397,7 +1425,11 @@ impl ClientWorker {
                     }
                 }
             }
-            let drain_tok = alloc_token(&mut self.next_token_id);
+            let drain_tok = alloc_token_unused(&mut self.next_token_id, |t| {
+                self.sessions_by_token.contains_key(&t)
+                    || self.old_path_drains.contains_key(&t)
+                    || self.hunt_tok_to_id.contains_key(&t)
+            });
             if self
                 .poll
                 .registry()
@@ -1529,6 +1561,7 @@ impl ClientWorker {
                     .unwrap_or_else(|| (VecDeque::new(), 0));
                 if self.token_by_client.get(&client_addr) == Some(&session_tok) {
                     self.token_by_client.remove(&client_addr);
+                    self.bump_non_mbb_epoch();
                 }
                 cancel_standby_for_client(
                     client_addr,
@@ -1661,7 +1694,7 @@ impl ClientWorker {
                 return;
             }
 
-            // 1) 更新真实数据面下行丢包率（基于 SRTP 双 SSRC 已稳定序号窗口，0 额外线开销且免疫 ECMP 乱序）
+            // 1) 更新真实数据面下行丢包率（基于 SRTP 双 SSRC 已稳定序号窗口，0 额外线开销且免疫 ECMP 乱序与单包尾损）
             if let Some(ref cipher) = sess.cipher {
                 let (settled_exp, settled_rx) = cipher.rx_settled_stats();
                 let new_since_last_ka = settled_exp.saturating_sub(sess.lane_last_ka_settled_exp);
@@ -1669,21 +1702,33 @@ impl ClientWorker {
                 let d_exp = settled_exp.saturating_sub(sess.lane_prev_settled_exp);
                 let d_rx = settled_rx.saturating_sub(sess.lane_prev_settled_rx);
                 if d_exp >= LANE_DATA_LOSS_MIN_PKTS {
-                    let raw_loss =
-                        (d_exp.saturating_sub(d_rx) as f64 / d_exp as f64).clamp(0.0, 1.0);
+                    let lost_pkts = d_exp.saturating_sub(d_rx);
+                    let raw_loss = if lost_pkts <= 1 {
+                        0.0
+                    } else {
+                        (lost_pkts as f64 / d_exp as f64).clamp(0.0, 1.0)
+                    };
                     sess.lane_data_loss_rate = if sess.lane_data_loss_rate == 0.0 {
                         raw_loss
                     } else {
                         sess.lane_data_loss_rate * (1.0 - LANE_DATA_LOSS_EWMA_ALPHA)
                             + raw_loss * LANE_DATA_LOSS_EWMA_ALPHA
                     };
+                    if sess.lane_data_loss_rate < 0.002 {
+                        sess.lane_data_loss_rate = 0.0;
+                    }
                     sess.lane_prev_settled_exp = settled_exp;
                     sess.lane_prev_settled_rx = settled_rx;
-                } else if new_since_last_ka == 0 && sess.lane_data_loss_rate > 0.0 {
-                    // 相邻两次保活间无新增已稳定包（含低速流转静默的 1..=23 残留情况）-> 平滑衰减防历史高丢包永久锁死
-                    sess.lane_data_loss_rate *= LANE_DATA_LOSS_IDLE_DECAY;
-                    if sess.lane_data_loss_rate < 0.001 {
-                        sess.lane_data_loss_rate = 0.0;
+                } else if new_since_last_ka < 16 {
+                    // 低速细流或静默期（<16包/保活窗）：持续平滑衰减历史数据面丢包率并重置残留尾窗基线，
+                    // 彻底根治大流量压测末尾 1 包乱序尾损在随后低流量期长期锁死在 3.7% 的误报！
+                    if sess.lane_data_loss_rate > 0.0 {
+                        sess.lane_data_loss_rate *= LANE_DATA_LOSS_IDLE_DECAY;
+                        if sess.lane_data_loss_rate < 0.002 {
+                            sess.lane_data_loss_rate = 0.0;
+                        }
+                    }
+                    if new_since_last_ka == 0 || sess.lane_data_loss_rate == 0.0 {
                         sess.lane_prev_settled_exp = settled_exp;
                         sess.lane_prev_settled_rx = settled_rx;
                     }
@@ -1695,8 +1740,13 @@ impl ClientWorker {
             }
 
             // 2) 更新单会话 STUN 抖动、RTT EWMA 与 STUN 上行同意丢包窗口
+            //    对 RTT 回落恢复赋予 0.25x 阻尼，防止单次排队毛刺恢复为正常 RTT 时二次叠加正向抖动惩罚！
             if let Some(prev_rtt) = sess.lane_rtt_last_ms {
-                let d = (ka_rtt_ms - prev_rtt).abs();
+                let d = if ka_rtt_ms >= prev_rtt {
+                    ka_rtt_ms - prev_rtt
+                } else {
+                    (prev_rtt - ka_rtt_ms) * 0.25
+                };
                 sess.lane_jitter_ms += (d - sess.lane_jitter_ms) / 4.0;
             }
             sess.lane_rtt_last_ms = Some(ka_rtt_ms);
@@ -1737,7 +1787,13 @@ impl ClientWorker {
 
             let explicit_rtt_breach =
                 explicit_target_ms > 0 && ka_rtt_ms > (explicit_target_ms as f64);
-            let is_degraded = explicit_rtt_breach || score < LANE_DEGRADE_SCORE_THRESHOLD;
+            // 若当次保活 0 重传、瞬时 RTT 已恢复至健康范围且无显著丢包，说明链路已自愈，不继续累加历史惯性退化计数！
+            let instant_healthy_recovery = ka_retries == 0
+                && !explicit_rtt_breach
+                && ka_rtt_ms <= ref_rtt.max(LANE_SCORE_RTT_FLOOR_MS) * 1.25 + 15.0
+                && loss_eff < LANE_DATA_LOSS_DEGRADE_RATE;
+            let is_degraded = (explicit_rtt_breach || score < LANE_DEGRADE_SCORE_THRESHOLD)
+                && !instant_healthy_recovery;
             let needed_streak = if !sess.lane_confirmed && !sess.is_prewarm {
                 LANE_TRIAL_DEGRADE_CONSECUTIVE
             } else {

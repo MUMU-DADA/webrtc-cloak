@@ -1087,14 +1087,23 @@ fn camouflage_hardening_invariants_stun_srtp_and_bypass() {
     let mut wbuf = [0u8; 2048];
     let mut rbuf = [0u8; 2048];
 
-    // (a) 250 full-MTU downlink video packets in <1ms -> multiple closed frames with M=1, max <= 60 pkts/frame
-    let big = [0x5Au8; 1200];
+    // (a) 250 full-MTU downlink video packets over realistic 300ms (~8 Mbps) -> multiple closed frames with M=1,
+    //     PLUS 10,000 packets over 1.000s (~100 Mbps) -> strict 1.00x wall-clock conservation (zero relativistic drift!)
+    let big = [0x5Au8; 1120];
     let mut max_same_ts = 0usize;
     let mut cur_ts = 0u32;
     let mut cur_run = 0usize;
     let mut closed_m1 = 0usize;
-    for _ in 0..250 {
-        let wn = tx.wrap_into(&big, &mut wbuf).unwrap();
+    let base_now = std::time::Instant::now();
+    for i in 0..250 {
+        let sim_now = base_now + std::time::Duration::from_micros(i * 1200);
+        let payload: &[u8] = if i % 9 == 8 { &big[..720] } else { &big[..] };
+        let wn = tx.wrap_into_at(payload, &mut wbuf, sim_now).unwrap();
+        assert!(
+            wn <= 1200,
+            "Proxy/Trunk outer SRTP UDP payload must stay <= 1200B (got {})",
+            wn
+        );
         let pt = wbuf[1] & 0x7F;
         let m = (wbuf[1] & 0x80) != 0;
         assert_eq!(pt, RTP_VIDEO_PT);
@@ -1109,17 +1118,37 @@ fn camouflage_hardening_invariants_stun_srtp_and_bypass() {
         if m {
             closed_m1 += 1;
         }
-        assert_eq!(rx.unwrap_into(&wbuf[..wn], &mut rbuf), Some(big.len()));
+        assert_eq!(rx.unwrap_into(&wbuf[..wn], &mut rbuf), Some(payload.len()));
     }
     assert!(
         max_same_ts <= 60,
-        "high-rate video burst must cap pkts/frame <= 60 (got {})",
+        "moderate-rate video stream must cap pkts/frame <= 60 (got {})",
         max_same_ts
     );
     assert!(
-        closed_m1 >= 4,
-        "250-pkt burst must emit multiple M=1 frame boundaries (got {})",
+        closed_m1 >= 6,
+        "300ms video stream must emit multiple M=1 frame boundaries (got {})",
         closed_m1
+    );
+
+    // High-BDP 300 Mbps relativistic drift check: 10,000 packets in 1.000s MUST advance RTP_TS by ~90,000 ticks (~1.00x)
+    let high_start = base_now + std::time::Duration::from_secs(1);
+    let wn0 = tx.wrap_into_at(&big, &mut wbuf, high_start).unwrap();
+    let ts_start = u32::from_be_bytes([wbuf[4], wbuf[5], wbuf[6], wbuf[7]]);
+    assert_eq!(rx.unwrap_into(&wbuf[..wn0], &mut rbuf), Some(big.len()));
+    let mut ts_end = ts_start;
+    for j in 1..=10_000u64 {
+        let sim_now = high_start + std::time::Duration::from_nanos(j * 100_000); // 10,000 pkts / 1.000s
+        let payload: &[u8] = if j % 8 == 0 { &big[..680] } else { &big[..] };
+        let wn = tx.wrap_into_at(payload, &mut wbuf, sim_now).unwrap();
+        ts_end = u32::from_be_bytes([wbuf[4], wbuf[5], wbuf[6], wbuf[7]]);
+        assert_eq!(rx.unwrap_into(&wbuf[..wn], &mut rbuf), Some(payload.len()));
+    }
+    let delta_ticks = ts_end.wrapping_sub(ts_start);
+    assert!(
+        (80_000..=100_000).contains(&delta_ticks),
+        "High-rate 90kHz RTP clock MUST track real-time 1.00x (~90,000 ticks/s), got {} ticks/s!",
+        delta_ticks
     );
 
     // (b) 100 tiny 45B ACK packets in <1ms -> 1 goes to PT=111, 99 spill to PT=96 and are widened smoothly
@@ -1324,14 +1353,20 @@ fn v70_dtls13_wire_stealth_grease_padding_and_downgrade_rejection() {
         }
         assert!(c_ok && s_ok && ch_checked);
 
-        // Close and check encrypted close_notify length variation (breaks fixed 24B fingerprint)
+        // Close and check BoringSSL-aligned L=0 (0x2B) unpadded encrypted close_notify (22B)
         cli.close().unwrap();
         loop {
             match cli.poll_output(&mut buf) {
                 Output::Packet(p) => {
-                    assert!(
-                        p.len() >= 28,
-                        "padded DTLS 1.3 close_notify must exceed constant 24B (got {}B)",
+                    assert_eq!(
+                        p[0], 0x2B,
+                        "DTLS 1.3 close_notify must use L=0 unified header 0x2B (got 0x{:02x})",
+                        p[0]
+                    );
+                    assert_eq!(
+                        p.len(),
+                        22,
+                        "BoringSSL-aligned unpadded L=0 DTLS 1.3 close_notify must be 22B (got {}B)",
                         p.len()
                     );
                     close_lens.insert(p.len());
@@ -1347,13 +1382,13 @@ fn v70_dtls13_wire_stealth_grease_padding_and_downgrade_rejection() {
         ext_orders.len()
     );
     assert!(
-        ack_lens.len() >= 3 && !ack_lens.contains(&72),
-        "DTLS 1.3 Server ACK lengths must be padded & variable (saw {:?})",
+        !ack_lens.is_empty() && !ack_lens.contains(&72),
+        "DTLS 1.3 Server ACK must use L=0 compact framing (saw {:?})",
         ack_lens
     );
     assert!(
-        close_lens.len() >= 3,
-        "DTLS 1.3 close_notify lengths must be padded & variable (saw {:?})",
+        close_lens.contains(&22),
+        "DTLS 1.3 close_notify must use BoringSSL L=0 22B framing (saw {:?})",
         close_lens
     );
 
@@ -1473,7 +1508,8 @@ fn v70_browser_ufrag_stun_scope_video_clock_and_dynamic_rtp_extensions() {
             4,
             "Chrome ufrag_remote must be 4 chars"
         );
-        assert_eq!(ice.priority, 0x7EFF_FFFF);
+        assert_eq!(ice.priority >> 24, 126);
+        assert_eq!(ice.priority & 0xFF, 255);
     }
 
     // 2. Endpoint-scoped STUN HKDF: isolates ports, isolates cloak vs bypass, matches DNAT port tag
@@ -1749,4 +1785,209 @@ fn r2_dtls13_flight4_corruption_fast_recovery() {
             "corrupted ServerHello.random causing all epoch-2 decrypts to fail MUST return Err immediately!"
         );
     }
+}
+
+#[test]
+fn v081_red_blue_camouflage_invariants() {
+    use dimpl::Output;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::time::{Duration, Instant};
+
+    // 1. RT-C01: RelayPassthrough IPv4->IPv6 XOR-MAPPED-ADDRESS rewrite + dual-key client verify
+    let psk = b"v081-red-blue-test-psk-0123456789";
+    let scope_psk = derive_stun_scope_key_for(psk, 19643, Some("main"), false);
+    let relay_mi = stun_hmac_key(&scope_psk);
+    let mig_mi = derive_ice_migration_key(&[0xAB; 32]);
+    let txid = make_fresh_stun_txid(&scope_psk);
+    let hidden_relay_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)), 58781);
+    let client_outer_v6 = SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x42)),
+        51281,
+    );
+    let upstream_resp = build_stun_success_response_with_key(&txid, hidden_relay_v4, &mig_mi);
+    assert_eq!(upstream_resp.len(), 64);
+    let rewritten =
+        rewrite_stun_success_xor_mapped(&upstream_resp, client_outer_v6, &relay_mi).unwrap();
+    assert_eq!(
+        rewritten.len(),
+        76,
+        "IPv6 outer peer must receive 76B family=0x02 STUN reply"
+    );
+    let verified =
+        parse_stun_success_dual_key(&rewritten, &scope_psk, &mig_mi, Some(&relay_mi)).unwrap();
+    assert!(verified.authenticated);
+    assert_eq!(verified.xor_mapped, Some(client_outer_v6));
+
+    // 2. RT-C03 / RT-C04 / RT-H01 / RT-H02: Trunk (0xFFFB) <=1200B ceiling, ACK widening, P=1=0% on media, M=1 on tails
+    let sk = [0x33u8; 32];
+    let mut tx = SrtpCloakCipher::new(&sk, 0x1111_2222, 0x3333_4444, false, CipherSuite::Aes128Gcm);
+    let mut rx = SrtpCloakCipher::new(&sk, 0x3333_4444, 0x1111_2222, true, CipherSuite::Aes128Gcm);
+    tx.set_dual_ssrc(true);
+    rx.set_dual_ssrc(true);
+    tx.set_wan_mtu(DEFAULT_WAN_MTU);
+    rx.set_wan_mtu(DEFAULT_WAN_MTU);
+
+    let mut wbuf = [0u8; 2048];
+    let mut rbuf = [0u8; 2048];
+    let t0 = Instant::now();
+
+    // 2a. Trunk 45B ACK burst: spilled PT=96 packets must widen >= 175B (fixes RT-C04 dead code)
+    let ack45 = [0x99u8; 45];
+    let mut trunk_ack_v_lens = Vec::new();
+    for i in 0..40u64 {
+        let wn = tx
+            .wrap_reverse_data_into_at(7, &ack45, &mut wbuf, t0 + Duration::from_micros(i * 100))
+            .unwrap();
+        let pt = wbuf[1] & 0x7F;
+        if pt == RTP_AUDIO_PT {
+            assert_eq!(wbuf[0], 0x90, "PT=111 Opus audio MUST NEVER set P=1 (0xB0)");
+        } else {
+            trunk_ack_v_lens.push(wn);
+        }
+        match rx.unwrap_into_ex(&wbuf[..wn], &mut rbuf) {
+            Some(SrtpFrame::ReverseData {
+                flow_id: 7,
+                len: 45,
+            }) => {}
+            other => panic!("unexpected trunk frame: {:?}", other),
+        }
+    }
+    assert!(
+        trunk_ack_v_lens.iter().all(|&l| (175..=1200).contains(&l)),
+        "Trunk spilled ACKs on PT=96 must widen into BWE range <=1200B: {:?}",
+        trunk_ack_v_lens
+    );
+
+    // 2b. Trunk 1128B full + 680B tail video bursts: 100% <= 1200B, 0% 0xB0 on slices, >85% M=1 on tails
+    let full_q = [0xAAu8; 1128];
+    let tail_q = [0xBBu8; 680];
+    let mut m1_total = 0usize;
+    let mut m1_on_tail = 0usize;
+    let mut sim_t = t0 + Duration::from_millis(50);
+    for burst in 0..12u64 {
+        for p in 0..7usize {
+            let is_tail = p == 6;
+            let pay: &[u8] = if is_tail { &tail_q } else { &full_q };
+            let wn = tx
+                .wrap_reverse_data_into_at(9, pay, &mut wbuf, sim_t)
+                .unwrap();
+            assert!(
+                wn <= 1200,
+                "Trunk SRTP packet exceeded 1200B ceiling: {}B",
+                wn
+            );
+            assert_eq!(
+                wbuf[0], 0x90,
+                "Encoded PT=96 video slice must have P=0 (0x90)"
+            );
+            let m = (wbuf[1] & 0x80) != 0;
+            if m {
+                m1_total += 1;
+                if is_tail {
+                    m1_on_tail += 1;
+                }
+            }
+            sim_t += Duration::from_micros(250);
+        }
+        // Advance 35ms between bursts (~16 Mbps interactive/streaming cadence)
+        let _ = burst;
+        sim_t += Duration::from_millis(35);
+    }
+    assert!(
+        m1_total >= 10 && m1_on_tail * 100 >= m1_total * 85,
+        "M=1 must land on short frame-tail packets (m1_on_tail={}/{})",
+        m1_on_tail,
+        m1_total
+    );
+
+    // 3. RT-H03 / RT-H05 / RT-M01: 8B cert serial, DTLS 1.3 ClientHello 0x002d + ChaCha order, L=0 (0x2B) ACK
+    let cert = generate_ephemeral_webrtc_cert();
+    assert!(
+        cert.certificate
+            .windows(2)
+            .any(|w| w[0] == 0x02 && w[1] == 0x08),
+        "X.509 WebRTC cert serial must be 8 bytes (64-bit)"
+    );
+    let cpu = detect_cpu_accel();
+    let cli_pool = build_dimpl_config_pool_for(
+        CipherPref::Fixed(CipherSuite::ChaCha20Poly1305),
+        &cpu,
+        true,
+        DEFAULT_WAN_MTU,
+        28,
+    );
+    let srv_pool = build_dimpl_config_pool_for(
+        CipherPref::Fixed(CipherSuite::ChaCha20Poly1305),
+        &cpu,
+        false,
+        DEFAULT_WAN_MTU,
+        28,
+    );
+    let now = Instant::now();
+    let mut cli = new_dtls_instance(DtlsMinVersion::V13Only, cli_pool.pick(), cert.clone(), now);
+    let mut srv = new_dtls_instance(DtlsMinVersion::V13Only, srv_pool.pick(), cert, now);
+    cli.set_active(true);
+    let _ = cli.handle_timeout(now);
+    let _ = srv.handle_timeout(now);
+    let mut dbuf = vec![0u8; 4096];
+    let ch = match cli.poll_output(&mut dbuf) {
+        Output::Packet(p) => p.to_vec(),
+        _ => panic!("expected DTLS 1.3 ClientHello"),
+    };
+    // Verify extension 0x002d (psk_key_exchange_modes: 00 2d 00 02 01 01) & ChaCha compat order (cc a9 before c0 2b)
+    assert!(
+        ch.windows(6)
+            .any(|w| w == [0x00, 0x2d, 0x00, 0x02, 0x01, 0x01]),
+        "DTLS 1.3 ClientHello must advertise psk_key_exchange_modes (0x002d)"
+    );
+    let pos_cca9 = ch.windows(2).position(|w| w == [0xcc, 0xa9]).unwrap();
+    let pos_c02b = ch.windows(2).position(|w| w == [0xc0, 0x2b]).unwrap();
+    assert!(
+        pos_cca9 < pos_c02b,
+        "ChaCha-first ClientHello must place 0xCCA9 ahead of 0xC02B"
+    );
+    srv.handle_packet(&ch).unwrap();
+    let mut s_flight = Vec::new();
+    loop {
+        match srv.poll_output(&mut dbuf) {
+            Output::Packet(p) => s_flight.push(p.to_vec()),
+            Output::Timeout(_) => break,
+            _ => {}
+        }
+    }
+    for p in &s_flight {
+        cli.handle_packet(p).unwrap();
+    }
+    let mut c_flight = Vec::new();
+    loop {
+        match cli.poll_output(&mut dbuf) {
+            Output::Packet(p) => c_flight.push(p.to_vec()),
+            Output::Timeout(_) => break,
+            _ => {}
+        }
+    }
+    for p in &c_flight {
+        srv.handle_packet(p).unwrap();
+    }
+    let mut ack_pkts = Vec::new();
+    loop {
+        match srv.poll_output(&mut dbuf) {
+            Output::Packet(p) => ack_pkts.push(p.to_vec()),
+            Output::Timeout(_) => break,
+            _ => {}
+        }
+    }
+    assert!(!ack_pkts.is_empty());
+    assert_eq!(
+        ack_pkts[0][0], 0x2B,
+        "Post-handshake Epoch 3 ACK must use L=0 unified header 0x2B (got 0x{:02x})",
+        ack_pkts[0][0]
+    );
+    assert!(
+        ack_pkts[0].len() <= 80,
+        "Unpadded post-handshake ACK must stay compact (got {}B)",
+        ack_pkts[0].len()
+    );
+    assert!(validate_dtls_datagram(&ack_pkts[0], true));
+    cli.handle_packet(&ack_pkts[0]).unwrap();
 }

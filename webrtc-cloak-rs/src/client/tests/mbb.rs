@@ -248,7 +248,12 @@ fn v38_byte_budget_mbb_and_delayed_bye_delivers_slow_backend_replies() {
                 r_latest.store(cport, Ordering::SeqCst);
                 let p1 = r_first.load(Ordering::SeqCst);
                 let kind = demux_rfc7983(&buf[..n]);
-                if p1 != 0 && cport != p1 && kind == PacketKind::Srtp && cutover_at.is_none() {
+                if p1 != 0
+                    && cport != p1
+                    && kind == PacketKind::Srtp
+                    && n >= 900
+                    && cutover_at.is_none()
+                {
                     cutover_at = Some(Instant::now());
                 }
                 if let Some(ct) = cutover_at {

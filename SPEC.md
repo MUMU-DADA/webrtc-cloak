@@ -1,8 +1,8 @@
-# WebRTC-Cloak Protocol Specification (`V4.0` / `v0.8.0`)
+# WebRTC-Cloak Protocol Specification (`V4.0` / `v0.9.0`)
 
-This document specifies the wire format, cryptographic schedule, state machine, operating topologies, embedded proxy architecture, zero-decrypt passthrough & `SIGHUP` hot-switch semantics, SIMD dispatch invariants, and security boundaries of `webrtc-cloak-rs`.
+This document specifies the wire format, cryptographic schedule, state machine, operating topologies, embedded proxy architecture, unified multi-channel single-trunk MPLS node daemon, colored zero-decrypt passthrough & `SIGHUP` hot-switch semantics, SIMD dispatch invariants, and security boundaries of `webrtc-cloak-rs`.
 
-> **Wire Compatibility Note (`v0.8.0`)**: `v0.8.0` is **100% wire-compatible with `v0.7.0` and `v0.7.1`** and can be upgraded independently. Relative to `v0.6.x`, `v0.7+` introduced breaking wire & key-domain upgrades — endpoint-scoped STUN HKDF, per-session DTLS-PFS `mi_key_mig` Ready keepalives, dynamic multi-element `24B/28B` RFC 8285 RTP headers, RFC 3550 `P=1` (`0xB0`) SRTP padding, and default `--dtls-min-version 1.3` (`V13Only`) — so upgrades from `v0.6.x` require updating both endpoints together.
+> **Wire Compatibility Note (`v0.9.0`)**: Core transport and proxy modes (`client`, `server`, `relay`, `reverse`, `proxy`, `selftest`) in `v0.9.0` are **100% wire-compatible with `v0.7.0`, `v0.7.1`, and `v0.8.0`** (vendored `quinn-proto` sends `1024B` `Initial` packets and automatically falls back to `1200B` on PTO `pto_count > 0`, while clients validate `0x0101` STUN replies against both endpoint-scoped and session-migration keys) and can be upgraded seamlessly node-by-node. Relative to `v0.6.x`, upgrades to `v0.7+` require updating both endpoints together.
 
 ---
 
@@ -56,11 +56,12 @@ stun_psk  = HKDF-SHA256(
 - Implemented with a vendored, hardened pure-Rust Sans-IO **`dimpl 0.9.0`** (`webrtc-cloak-rs/patches/dimpl`) using mutual rotating ephemeral self-signed ECDSA P-256 certificates (`CN=WebRTC`, 20–24h per-worker cache).
 - **Default `--dtls-min-version 1.3` (`DtlsMinVersion::V13Only`)**: Calls `Dtls::new_13`, completely disabling DTLS 1.2 fallback to eliminate 1-byte MITM downgrade attacks and plaintext `CN=WebRTC` certificate exposure. Explicit `--dtls-min-version auto` (`Dtls::new_auto`) retains RFC 8446 §4.1.3 `DOWNGRD\x01` downgrade sentinel protection.
 - **0% `HelloRetryRequest` & 0% `EXT_PADDING (0x0015)`**: Because ICE STUN already authenticates the peer 5-tuple and prevents amplification, the server responds with a 1-RTT direct `ServerHello` (0% HRR), and `ClientHello` omits `0x0015` zero-padding blobs. Client `DtlsConfigPool` uses a single consistent per-process MTU (pool size = 1).
-- **Chrome/BoringSSL `ClientHello` Wire Parity** (unified across `V13Only` and `auto`):
-  - Cipher suites: `[GREASE, 0x1301, 0x1302, 0x1303, 0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8, 0xC013, 0xC014]`.
-  - `use_srtp` profile order: `[0x0007, 0x0008, 0x0001]`.
+- **Chromium/BoringSSL `ClientHello` Wire Parity (`v0.7.0`–`v0.9.0`)** (unified across `V13Only` and `auto`):
+  - Cipher suites: `[GREASE, 0x1301, 0x1302, 0x1303, 0xCCA9, 0xCCA8, 0xC02B, 0xC02F, 0xC02C, 0xC030, 0xC013, 0xC014]` (ChaCha-first TLS 1.2 compatibility order matching Chromium BoringSSL).
+  - `use_srtp` profile order: `[0x0007, 0x0008, 0x0001]`; includes `psk_key_exchange_modes (0x002d)` (`psk_dhe_ke = 0x01`).
   - RFC 8701 GREASE in cipher suites, `supported_versions`, `supported_groups` + matching `key_share`, plus **BoringSSL-pinned GREASE extension bookends**: `exts[0]` = empty GREASE, `exts[last]` = 1B `0x00` GREASE, with Fisher-Yates randomization applied strictly to interior extensions.
-- **RFC 9147 §4.2 Inner Ciphertext Padding**: Randomized inner plaintext padding is applied to DTLS 1.3 `Handshake`, `Ack`, and `Alert` records, eliminating fixed Flight-4 (`709B`), Flight-5 (`506B`), Server ACK (`72B`), and `close_notify` (`24B`) length fingerprints.
+  - Ephemeral X.509 certificates use 8-byte (`64-bit`) positive serial numbers and 50/50 High-S / Low-S ECDSA signature normalization (`v0.9.0`), avoiding deterministic Low-S-only RustCrypto signatures.
+- **RFC 9147 §4.2 Handshake Padding & BoringSSL `L=0` Control Records (`v0.9.0`)**: Randomized inner plaintext padding is applied to DTLS 1.3 `Handshake` flights (eliminating fixed Flight-4/Flight-5 lengths), while non-Handshake DTLS 1.3 records (`Ack` = `70B`, `Alert` `close_notify` = `22B`) use BoringSSL's native unpadded `L=0` (`0x2B`) unified header without explicit length field; Epoch-0 plaintext Alerts on empty certificates are suppressed.
 - **Pre-Validation & Spoof/Corruption Resilience**:
   - `validate_dtls_datagram(pkt, ready_only_alert)` validates RFC 9147 Unified Ciphertext (`001C_SL_EE`, `C=0`, `rec_len >= 18`) and plaintext-framed records (`20..=23`, `26` only at `epoch=0` during handshake; rejects `epoch=0` Alert and `Ready`-state plaintext `ct=26`).
   - Partial-handled coalesced Flight-4 records preserve missing trailing handshake messages (e.g., `Finished`) across retransmissions; server requires `record_seq == 0` (`pkt[5..11] == [0; 6]`) before accepting `is_fresh_epoch0_ch` resets and silently drops invalid handshake records per RFC 9147 §4.5.2; client `enable_peer_encryption()` detects poisoned `ServerHello` (`hs_decrypt_failures >= 3`) for `< 9ms` fail-fast reset.
@@ -105,19 +106,19 @@ iv[8..12] = ext_seq[31:0]
 [AEAD Ciphertext: inner_frame || random_pad (if P=1, final byte = pad_len)]
 [16B AEAD/MAC Tag]
 ```
-- **RFC 3550 `P=1` (`0xB0`) Padding & Dynamic Widening**:
-  - When `pad_len >= 4`, ~12.5% of SRTP packets set `P=1` (`0xB0`, mixed with `0x90`) with the trailing pad-count byte per RFC 3550 §5.1.
-  - Standard packets receive `0..=63B` random padding; large packets (`>= 1340B`) narrow to `0..=7B`; tiny packets (`< 160B`, e.g., high-rate QUIC ACKs) spilled into Video SSRC (`PT=96`) widen smoothly (up to `1040B` cap, clamped by WAN MTU) to eliminate `< 89B` video-stream spikes.
+- **Authentic `libwebrtc` `<= 1200B` Video Ceiling, `P=1` Semantics & Dynamic Widening (`v0.9.0`)**:
+  - Outer SRTP video packets enforce `LIBWEBRTC_VIDEO_MTU_CEILING = 1200B` whenever `base_total <= 1200B` (paired with `DEFAULT_PROXY_INNER_MTU = 1128B` and `quinn-proto` `MIN_INITIAL_SIZE = 1024B`, yielding `0.00%` `> 1200B` packets on proxy/trunk sessions).
+  - `0xB0` (`P=1`) padding is **never** set on `PT=111` Opus audio or encoded `PT=96` video slices (`> 500B`); `P=1` is restricted strictly to pure padding/BWE-style packets, while small control/ACK frames (`< 160B`, including `0xFFFB` trunk data carrying QUIC ACKs) spilled onto `PT=96` widen smoothly into the `185..=450B` BWE probe range.
 - `inner_frame` (first 2 bytes BE act as length for data `<= 65400`, or reserved magic `>= 0xFFFA` inside AEAD ciphertext):
   - **Normal UDP Data**: `[inner_len: u16 BE (<= 65400)] || [udp_payload]`
   - **`0xFFFE` In-Band Selftest Probe**: `[0xFFFE: u16 BE] || [probe_len: u16 BE (<= 1460)] || [probe_payload]` (echoed 1:1 by Ready server; never forwarded to backend; never emitted by idle `PreWarm` or `proxy` sessions).
   - **`0xFFFD` V4 1-RTT Path Challenge/Response/Confirm**: `[0xFFFD: u16 BE] || [len] || [0x01|0x02|0x03 || nonce(8B) || optional epoch_be(8B)]` (unpadded server challenge = `24B RTP + 4B ctrl + 17B body + 16B tag = 61B`).
   - **`0xFFFC` V4 MBB Atomic Handover**: `[0xFFFC: u16 BE] || [len] || [0x01 || old_ufrag_len || old_ufrag || HKDF-SHA256(old_skey, new_skey, "handover-v4")]` (and server ack `[0x02 || 0x01|0x00]`).
-  - **`0xFFFB` Reverse Tunnel Multiplexed Data**: `[0xFFFB: u16 BE] || [payload_len: u16 BE (<= 65396)] || [flow_id: u32 BE] || [udp_payload]` (used exclusively by `webrtc-cloak reverse --entry | --agent`).
-  - **`0xFFFA` Reverse Tunnel Control**: `[0xFFFA: u16 BE] || [ctrl_len: u16 BE] || [opcode: u8 || body]` (`0x01 REV_OP_HELLO`, `0x02 REV_OP_HELLO_ACK`, `0x03 REV_OP_FLOW_CLOSE`).
-- **Dual-SSRC Routing & Quantized Video Clock**:
-  - `PT=111` (Opus 48 kHz, 960 ticks/20ms): packets smaller than jittered threshold `180..=307B`, strictly capped to **at most 1 packet per 20ms frame (`<= 50 pps`)**; talkspurt `M=1` after `>= 200ms` silence.
-  - `PT=96` (Video 90 kHz): all remaining and overflow packets. Video timestamps quantize to realistic **30/60 FPS** (`3000` / `1500` ticks ± `180` jitter, strictly `min_dt >= 1320` ticks `<= 68 FPS`, `0.00%` `>200 FPS` spikes), with randomized per-frame packet caps (`18..=56` for large-packet frames, `6..=19` for small-packet overflow frames, hard cap `<= 60` pkts/frame; eliminates mechanical 3-packet micro-frames) and strict RFC 3550 `M=1` causality.
+  - **`0xFFFB` Multiplexed Data (`reverse` `flow_id` / `trunk` MPLS `label`)**: `[0xFFFB: u16 BE] || [payload_len: u16 BE (<= 65396)] || [id_or_label: u32 BE] || [inner_payload]`.
+  - **`0xFFFA` Multiplexed Control (`reverse` & `trunk` Mesh Ops)**: `[0xFFFA: u16 BE] || [ctrl_len: u16 BE] || [opcode: u8 || body]` (`0x01..0x03` for `reverse`; `0x10..0x13` for `trunk` `PEER_HELLO`, `PEER_HELLO_ACK`, `MESH_HEARTBEAT`, `CIRCUIT_DOWN`).
+- **Dual-SSRC Routing, Wall-Clock 90 kHz Video Clock & Idle Opus DTX (`v0.9.0`)**:
+  - `PT=111` (Opus 48 kHz, 960 ticks/20ms): packets smaller than jittered threshold `180..=307B`, strictly capped to **at most 1 packet per 20ms frame (`<= 50 pps`)**; talkspurt `M=1` after `>= 200ms` silence; persistent tunnels emit `< 1 kbps` `PT=111` (`V=0`) Opus DTX comfort-noise frames during idle windows.
+  - `PT=96` (Video 90 kHz): all remaining and overflow packets. Video timestamps are governed by real wall-clock elapsed time quantized to **30/60 FPS** (`1.00×` real-time conservation against `abs-send-time` even at `800+ Mbps`), with `M=1` aligned onto short `180..=1040B` frame-tail packets and active SRTCP TWCC feedback paced at `110..=300ms`.
   - Independent 2048-packet RFC 6479 sliding replay rings per SSRC; shared global `0xBEDE` TWCC sequence.
 - **PPPoE Anti-Fragmentation (IPv4 & IPv6)**: Default `--mtu 1488` enforces outer UDP `<= 1460B` on IPv4 (28B IPv4+UDP header) and `<= 1440B` on IPv6 (48B IPv6+UDP header, `< 1492B` PPPoE); STUN `XOR-MAPPED-ADDRESS` implements RFC 5389 §15.2 for both IPv4 (`64B` total reply) and IPv6 (`76B` total reply).
 
@@ -164,9 +165,9 @@ iv[8..12] = ext_seq[31:0]
 - Shares a single UDP 5-tuple between minimal `68B` authenticated RFC 5389 STUN probes (isolated under `bypass:` HKDF domain) and raw unframed inner UDP payloads (e.g., QUIC / WireGuard).
 - Delivers zero payload overhead, zero double-encryption, and full kernel `UDP_SEGMENT` (UDP GSO) compatibility for non-DPI ECMP lane hunting, seamless NAT-rebinding port migration (3s drain overlap), and blackhole escape. Companion `bypass --responder` serves ultra-lightweight STUN replies.
 
-### 7.2 Native Single-Process Zero-Loopback Relay (`webrtc-cloak relay`, `v0.6.0`–`v0.8.0`)
+### 7.2 Native Single-Process Zero-Loopback Relay (`webrtc-cloak relay`, `v0.6.0`–`v0.9.0`)
 - Supports four single-thread `mio::Poll` relay modes:
-  - **`passthrough` (`v0.8.0`, Zero-Decrypt L4 UDP Pass-Through)**: Pure L4 IPv6↔IPv4 UDP forwarding with **zero decryption/encryption and zero PSK requirement** (`--psk` optional), `recvmmsg`/`sendmmsg` batching (`--udp-batch`), idle session GC, and bounded LRU eviction (`--max-sessions`). Pins one dedicated connected upstream UDP socket per client source `SocketAddr`, preserving end-to-end client↔exit DTLS 1.3 + Dual-SSRC SRTP, `--lane-hunt` multi-port probing, and 0ms MBB rotation through the relay.
+  - **`passthrough` (`v0.8.0`–`v0.9.0`, Colored Zero-Decrypt L4 UDP Pass-Through)**: Pure L4 IPv6↔IPv4 UDP forwarding with zero SRTP/DTLS decryption on the relay, `recvmmsg`/`sendmmsg` batching (`--udp-batch`), `16 MiB` socket buffers, idle session GC, and bounded LRU eviction (`--max-sessions`). When `--psk` / slot coloring is configured (`v0.9.0`), the relay verifies first-packet STUN `MESSAGE-INTEGRITY` (`0B` silent drop on unauthorized probes), blocks cross-port STUN replay amplification via `PassthroughTxidFilter` (`8192` entries, `25s` TTL, `+0` upstream socket allocations), and rewrites outbound `0x0101` STUN `XOR-MAPPED-ADDRESS` + `MESSAGE-INTEGRITY` + `FINGERPRINT` to the client's outer `peer_addr` (`64B` IPv4 ↔ `76B` IPv6, `0B` hidden relay IP leakage).
   - **`bypass` / `cloak` / `reverse`**: Fuses ingress `ServerWorker` (Leg 1 DTLS 1.3 + SRTP termination) and egress `BypassWorker`, `ClientWorker`, or reverse-listening `ServerWorker` inside a single `mio::Poll` loop (`SharedPoll`) with zero localhost loopback sockets, independent ingress/egress PSKs (`--upstream-psk[-file]`), independent STUN scopes (`--upstream-stun-scope`), independent cipher suites/DTLS minimums, and full `0xFFFC`/`0xFFFD` self-healing.
 - **Zero-Downtime `SIGHUP` Hot-Switching (`--hot-config <PATH>`, `v0.8.0`)**:
   - Uses an async-signal-safe Unix `SIGHUP` self-pipe (`RELOAD_PIPE_TOKEN = Token(usize::MAX - 2)`) and zero-dependency `key=value`/flat-JSON config loader (`src/hot_reload.rs`) without ever closing the bound ingress UDP socket.
@@ -195,6 +196,19 @@ iv[8..12] = ext_seq[31:0]
   - On reverse peer `SIGKILL` + reconnect, `ServerHook::Proxy` receives `NewConnection` and immediately reaps orphaned `ServerQuicConn` and backend TCP/UDP sockets (`0` FD leaks; lossless outer MBB `0xFFFC` handovers transfer the outer pipe without emitting `NewConnection`).
   - Both `ProxyServerEngine` (DL) and `ProxyClientEngine` (UL) shape continuous bulk TCP→QUIC streams into `5..=10 * mss + 500..=979B` video-frame bursts (yielding `~10–12%` non-full frame-tail packets under bulk load with zero buffering penalty on tiny interactive writes), pipelining up to `16` strictly frame-separated bursts per pass into a shared 32-pkt `sendmmsg` batch, calibrated with Brutal `CWND_BDP_GAIN = 1.00` (matching `quinn-proto`'s 1.25× pacer to avoid `fq flows_plimit` drops) and Linux `timerfd` nanosecond wakeup (`PROXY_TIMER_TOKEN`) to eliminate sub-millisecond `epoll_wait` rounding stalls (`v0.8.0`).
   - **In-Process Make-Before-Break Hot-Switch (`proxy --client --hot-config <PATH>`, `v0.8.0`)**: On `SIGHUP`, keeps local SOCKS5 and `--tcp-forward` listeners open continuously, spawns a standby `(ClientWorker, QuicTunnel)` in an isolated 1M-token slot (`CLIENT_TOK_SLOT_STRIDE`), and waits up to `--hot-switch-timeout` (default `12s`) for end-to-end outer DTLS 1.3 + inner QUIC `CtrlHello` readiness. Upon readiness, atomically promotes standby to primary for all new TCP/UDP streams while moving the previous tunnel into a draining pool (up to 60s grace) so in-flight TCP streams complete with zero drops; on timeout or invalid config, automatically aborts and rolls back with zero disruption to live traffic.
+  - **High-BDP Mode (`--proxy-high-bdp`, `v0.9.0`)**: Dynamically scales inner QUIC per-stream/connection receive & send windows up to `6 / 64 / 96 MiB` with `64 KiB` user-space read-ahead framing, `180ms` post-idle Brutal startup ramp, deterministic QUIC stateless reset, and an 8-byte PN/key-generation integrity tag in No-op inner QUIC mode.
+
+### 7.5 Unified Multi-Channel Node Daemon (`node` / `ctl`) & Single-Trunk MPLS Multiplexing (`v0.9.0`)
+- **Declarative Node Daemon & `0-RST` `LocalProxyFacade`**:
+  - `webrtc-cloak node -c <NODE.CONF>` orchestrates `Edge` and `Relay` roles from a single static configuration with strict anti-SSRF endpoint validation, controlled via Unix domain socket (`webrtc-cloak ctl <keygen|status|switch|rollback>`).
+  - Client channels (`[channels.<id>]`) bind permanent local mixed listeners (`LocalProxyFacade`) that never close across profile switches or rollbacks, draining existing TCP/SOCKS5 connections cleanly (`0 RST`) while routing new connections to the active generation.
+  - Relay channels automatically multiplex onto a single shared UDP listening port via `RelayBarrierBus` and colored STUN slot routing.
+- **Single Cross-Border Trunk, `0xFFFB` MPLS Switching & End-to-End `A2-Lite` PFS**:
+  - `TrunkIngressHub` consolidates multiple concurrent proxy circuits (`SOCKS5` and `tcp_forwards`) over **strictly one** outer WebRTC-Cloak session per upstream relay anchor.
+  - `TrunkRelay` (`TrunkSwitch`) performs $O(1)$ label-swap forwarding (`LabelRoute`: `LocalExit`, `Forward` to next-hop relay/exit, or `Reverse` to NAT-behind `TrunkExitReverse` auto-rehoming peers) and pushes instant `TRUNK_OP_CIRCUIT_DOWN` notifications on upstream loss.
+  - Each circuit negotiates end-to-end **`A2-Lite` PFS** (`P-256` static-ephemeral mutual authentication + `HKDF-SHA256` symmetric QUIC AEAD, `AES-128-GCM` / `ChaCha20-Poly1305`) directly between `TrunkIngress` and the final `TrunkExit`, keeping intermediate relays cryptographically blind to inner payloads while coordinating bidirectional Brutal fairness via water-filling VIP (`< 300B`) + DRR scheduling and in-band `CtrlRateUpdate`.
+- **Overseas Zero-Crypto `PlainMPLS` (`OVERSEAS ↔ OVERSEAS` Only)**:
+  - Non-censored inter-relay / relay-to-exit legs may enable `plain_mpls = true`, framing packets in the RFC 7983 `64..=127` unallocated first-byte range (`PLAIN_MPLS_HDR_LEN` with constant-time 16B `BLAKE2s`/SHA256-derived authentication token) to eliminate redundant outer DTLS/SRTP encryption while keeping end-to-end `A2-Lite` QUIC AEAD intact. `NodeConfig::parse` hard-rejects `plain_mpls` on any `zone = "cn"` node or `trunk_ingress` profile.
 
 ---
 

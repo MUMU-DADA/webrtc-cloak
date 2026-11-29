@@ -47,6 +47,33 @@ pub fn derive_stun_scope_key(psk: &[u8], port: u16) -> [u8; 32] {
     derive_stun_scope_key_for(psk, port, None, false)
 }
 
+/// Derive a per-profile STUN first-packet routing key for zero-decrypt `passthrough` relays
+/// (`stun-scope:<profile_id>`). Holding this derived key lets a relay disambiguate `staging_slot`
+/// vs `active_slot` STUN handshakes without ever holding `link_psk` or decrypting E2E DTLS/SRTP.
+pub fn derive_profile_stun_verify_key(link_psk: &[u8], profile_id: &str) -> [u8; 32] {
+    derive_stun_scope_key_for(link_psk, 0, Some(profile_id), false)
+}
+
+/// Zero-allocation fast-path verification of a 64–92B Chrome ICE STUN Binding Request against a
+/// derived scope key (`scope_psk` -> `mi_key = stun_hmac_key(scope_psk)`).
+/// Used on unknown 5-tuple cold-path packets in `PassthroughTable` (~150ns constant-time HMAC).
+#[inline]
+pub fn verify_stun_request_fast(
+    pkt: &[u8],
+    scope_psk: &[u8],
+    mi_key: &[u8; 32],
+) -> Option<[u8; 12]> {
+    if pkt.len() < 64 || pkt.len() > 128 || pkt[0] > 3 {
+        return None;
+    }
+    let parsed = parse_stun_with_key(pkt, scope_psk, mi_key)?;
+    if parsed.authenticated && parsed.msg_type == STUN_BINDING_REQUEST {
+        Some(parsed.txid)
+    } else {
+        None
+    }
+}
+
 type HmacSha1 = Hmac<Sha1>;
 
 /// Build a compact 16-entry half-byte IEEE 802.3 CRC32 lookup table (64 B vs 16 KiB in `crc32fast`).
@@ -126,8 +153,12 @@ impl SessionIceParams {
     pub fn generate() -> Self {
         let mut tie_breaker = [0u8; 8];
         fill_random(&mut tie_breaker);
-        // Standard RFC 8445 preferred host candidate priority (local_pref = 65535 -> 0x7effffff).
-        let priority = (ICE_HOST_TYPE_PREF << 24) | (0xFFFFu32 << 8) | ICE_COMPONENT_RTP_REV;
+        // Realistic Chromium BasicPortAllocator host candidate local_pref values
+        // (avoids 100% constant 0x7effffff across all single-socket sessions).
+        const HOST_LOCAL_PREFS: [u32; 5] = [0xFFFF, 0xFFFE, 0xFFFD, 0xFEFF, 0xFEFE];
+        let pref_idx = (tie_breaker[0] as usize) % HOST_LOCAL_PREFS.len();
+        let local_pref = HOST_LOCAL_PREFS[pref_idx];
+        let priority = (ICE_HOST_TYPE_PREF << 24) | (local_pref << 8) | ICE_COMPONENT_RTP_REV;
         // Strictly match our Chrome/BoringSSL GREASE DTLS 1.3 ClientHello persona:
         // always emit exact 4-char Base64 ufrags (eliminates Firefox ufrag + Chrome GREASE chimera).
         let ufrag_local = rand_ufrag_chrome();
@@ -143,7 +174,8 @@ impl SessionIceParams {
     /// Derive a sibling ICE candidate sharing the exact same session `ufrag` and `tie_breaker`
     /// with RFC 8445 monotonically decremented host `local_pref`.
     pub fn with_candidate_index(&self, idx: u16) -> Self {
-        let local_pref = 0xFFFFu32.saturating_sub(idx as u32);
+        let base_pref = (self.priority >> 8) & 0xFFFF;
+        let local_pref = base_pref.saturating_sub(idx as u32);
         let priority = (ICE_HOST_TYPE_PREF << 24) | (local_pref << 8) | ICE_COMPONENT_RTP_REV;
         Self {
             ufrag_local: self.ufrag_local.clone(),
@@ -400,6 +432,81 @@ pub fn build_stun_success_response_with_key(
     let (xma, xlen) = encode_xor_mapped(peer, txid);
     push_stun_attr(&mut body, STUN_ATTR_XOR_MAPPED_ADDRESS, &xma[..xlen]);
     finalize_stun_with_key(STUN_BINDING_SUCCESS, txid, &body, mi_key)
+}
+
+/// Rewrite `XOR-MAPPED-ADDRESS` on an outbound `STUN_BINDING_SUCCESS` (`0x0101`) transiting a
+/// colored `RelayPassthrough` node so the wire reflects the client's true outer `SocketAddr`
+/// (converting 64B IPv4 <-> 76B IPv6 when needed and scrubbing the relay's hidden upstream IP)
+/// without exposing `link_psk` or DTLS/SRTP keys to the relay.
+pub fn rewrite_stun_success_xor_mapped(
+    pkt: &[u8],
+    new_peer: SocketAddr,
+    relay_mi_key: &[u8; 32],
+) -> Option<Vec<u8>> {
+    if pkt.len() < STUN_HDR_LEN + STUN_MI_TLV_LEN + STUN_FP_TLV_LEN {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([pkt[0], pkt[1]]);
+    let msg_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    let magic = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+    if msg_type != STUN_BINDING_SUCCESS
+        || magic != STUN_MAGIC_COOKIE
+        || !msg_len.is_multiple_of(4)
+        || STUN_HDR_LEN + msg_len != pkt.len()
+    {
+        return None;
+    }
+    // Verify trailing RFC 5389 FINGERPRINT before rewriting
+    let fp_pos = pkt.len() - STUN_FP_TLV_LEN;
+    let fp_type = u16::from_be_bytes([pkt[fp_pos], pkt[fp_pos + 1]]);
+    let fp_len = u16::from_be_bytes([pkt[fp_pos + 2], pkt[fp_pos + 3]]) as usize;
+    if fp_type != STUN_ATTR_FINGERPRINT || fp_len != 4 {
+        return None;
+    }
+    let expected_crc = stun_crc32(&pkt[..fp_pos]) ^ STUN_FINGERPRINT_XOR;
+    let got_crc = u32::from_be_bytes([
+        pkt[fp_pos + 4],
+        pkt[fp_pos + 5],
+        pkt[fp_pos + 6],
+        pkt[fp_pos + 7],
+    ]);
+    if got_crc != expected_crc {
+        return None;
+    }
+    let mut txid = [0u8; 12];
+    txid.copy_from_slice(&pkt[8..STUN_HDR_LEN]);
+    Some(build_stun_success_response_with_key(
+        &txid,
+        new_peer,
+        relay_mi_key,
+    ))
+}
+
+/// Verify an inbound `STUN_BINDING_SUCCESS` (`0x0101`) against either the session's ephemeral
+/// DTLS-PFS `primary_mi_key` (direct exit) or `relay_mi_key` (`stun_mi_key` when a colored
+/// `RelayPassthrough` node scrubbed its upstream IP from `XOR-MAPPED-ADDRESS`).
+/// Server-side request verification STILL strictly requires `mi_key_mig`.
+pub fn parse_stun_success_dual_key(
+    data: &[u8],
+    psk: &[u8],
+    primary_mi_key: &[u8; 32],
+    relay_mi_key: Option<&[u8; 32]>,
+) -> Option<ParsedStun> {
+    if let Some(p) = parse_stun_with_key(data, psk, primary_mi_key) {
+        if p.authenticated && p.msg_type == STUN_BINDING_SUCCESS {
+            return Some(p);
+        }
+    }
+    if let Some(rk) = relay_mi_key {
+        if !bool::from(primary_mi_key.ct_eq(rk)) {
+            if let Some(p) = parse_stun_with_key(data, psk, rk) {
+                if p.authenticated && p.msg_type == STUN_BINDING_SUCCESS {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Zero-allocation pre-auth peek of `USERNAME` on a framed `STUN_BINDING_REQUEST` so the server

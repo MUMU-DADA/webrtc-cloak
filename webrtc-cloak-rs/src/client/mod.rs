@@ -63,10 +63,14 @@ pub(super) const CLIENT_MIG_ECHO_INTERVAL_MS: u64 = 250;
 pub(super) const CLIENT_SRTCP_INIT_MIN_MS: u64 = 250;
 /// 客户端进入 Ready 后首条 SRTCP 心跳的最大延迟（毫秒）。
 pub(super) const CLIENT_SRTCP_INIT_MAX_MS: u64 = 600;
-/// 客户端活跃媒体传输期 SRTCP 最小发送间隔（毫秒）。
-pub(super) const CLIENT_SRTCP_ACTIVE_MIN_MS: u64 = 900;
+/// 客户端活跃媒体传输期 SRTCP 最小发送间隔（毫秒，对齐真实浏览器 WebRTC TWCC 反馈频率）。
+pub(super) const CLIENT_SRTCP_ACTIVE_MIN_MS: u64 = 110;
 /// 客户端活跃媒体传输期 SRTCP 最大发送间隔（毫秒）。
-pub(super) const CLIENT_SRTCP_ACTIVE_MAX_MS: u64 = 1900;
+pub(super) const CLIENT_SRTCP_ACTIVE_MAX_MS: u64 = 280;
+/// 常驻隧道空闲期 Opus DTX 静音舒适噪声最小间隔（毫秒，<1 kbps 消除长时空闲零媒体包特征）。
+pub(super) const CLIENT_IDLE_DTX_MIN_MS: u64 = 480;
+/// 常驻隧道空闲期 Opus DTX 静音舒适噪声最大间隔（毫秒）。
+pub(super) const CLIENT_IDLE_DTX_MAX_MS: u64 = 1250;
 /// 细流挂起场景下强制兜底 MBB 硬轮换的最短时长下限（5 小时，秒）。
 const CLIENT_MBB_HARD_ROTATE_MIN_SECS: u64 = 5 * 3600;
 /// 兜底硬轮换随机区间的最小跨度保底值（30 分钟，秒）。
@@ -106,6 +110,7 @@ pub struct ClientConfig {
 pub(crate) enum ClientDownlink<'a> {
     Relay(&'a mut crate::server::ServerWorker),
     ReverseAgent(&'a mut crate::reverse::ReverseAgentMux),
+    Trunk(&'a mut dyn crate::trunk::TrunkFrameSink),
     #[cfg(feature = "embedded-proxy")]
     Proxy(&'a mut crate::proxy::ProxyClientEngine),
     #[cfg(feature = "embedded-proxy")]
@@ -118,21 +123,31 @@ pub(crate) const REV_BACKEND_TOK_BASE: usize = 1usize << (usize::BITS - 2);
 pub(crate) const CLIENT_TOK_SLOT_STRIDE: usize = 1 << 20;
 
 #[inline]
-pub(super) fn alloc_token(next_id: &mut usize) -> Token {
+pub(super) fn alloc_token_unused(
+    next_id: &mut usize,
+    mut is_used: impl FnMut(Token) -> bool,
+) -> Token {
     let slot_base = (*next_id / CLIENT_TOK_SLOT_STRIDE) * CLIENT_TOK_SLOT_STRIDE;
     let slot_start = if slot_base == 0 { 1 } else { slot_base };
     let slot_end = slot_base + CLIENT_TOK_SLOT_STRIDE;
-    let id = if *next_id < slot_start || *next_id >= slot_end {
-        slot_start
-    } else {
-        *next_id
-    };
-    *next_id = if id + 1 >= slot_end {
-        slot_start
-    } else {
-        id + 1
-    };
-    Token(id)
+    let max_tries = slot_end.saturating_sub(slot_start).max(1);
+    for _ in 0..max_tries {
+        let id = if *next_id < slot_start || *next_id >= slot_end {
+            slot_start
+        } else {
+            *next_id
+        };
+        *next_id = if id + 1 >= slot_end {
+            slot_start
+        } else {
+            id + 1
+        };
+        let tok = Token(id);
+        if !is_used(tok) {
+            return tok;
+        }
+    }
+    Token(slot_start)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,6 +200,7 @@ pub(super) struct ClientSession {
     pub(super) next_retry_at: Instant,
     pub(super) next_keepalive_at: Instant,
     pub(super) next_srtcp_at: Instant,
+    pub(super) next_dtx_at: Instant,
     pub(super) pending_close_notify_at: Option<Instant>,
     pub(super) dtls_next_timeout: Option<Instant>,
     pub(super) is_standby: bool,
@@ -213,13 +229,15 @@ pub(super) struct ClientSession {
     pub(super) rate_15s: RollingByteWindow,
     pub(super) rate_5min: RollingByteWindow,
     pub(super) retries: u32,
-    /// In-flight RFC 7675 STUN consent check transaction (RFC 5389 §7.2.1 same-txid retransmission).
+    /// In-flight RFC 7675 STUN consent check transaction + 4-slot recent txid ring (preserves delayed replies after RTO1).
     pub(super) ka_txid: Option<[u8; 12]>,
     pub(super) ka_pkt: Vec<u8>,
     pub(super) ka_retries: u8,
     pub(super) ka_max_retries: u8,
     pub(super) ka_rto_at: Option<Instant>,
     pub(super) ka_sent_at: Option<Instant>,
+    pub(super) ka_inflight: [([u8; 12], Option<Instant>, u8); 4],
+    pub(super) ka_inflight_pos: u8,
     /// V4 1-RTT ICE path migration state & loss-resilient 0xFFFD response echo
     pub(super) mig_txid: Option<[u8; 12]>,
     pub(super) mig_retries: u8,

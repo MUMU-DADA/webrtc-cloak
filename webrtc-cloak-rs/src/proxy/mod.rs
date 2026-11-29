@@ -21,11 +21,14 @@ mod tests;
 
 pub(crate) use self::client::ProxyClientEngine;
 pub use self::client::{
-    run_proxy_client, run_proxy_client_reverse, ProxyClientConfig, ReverseProxyClientConfig,
+    run_proxy_client, run_proxy_client_reverse, run_proxy_client_with_ready, ProxyClientConfig,
+    ReverseProxyClientConfig,
 };
 pub use self::proto::{
     parse_bandwidth_bps, parse_tcp_forward_rule, AclConfig, AclRule, TcpForwardRule,
 };
+#[allow(unused_imports)]
+pub use self::quic_crypto::{A2LiteConfig, A2LiteContext};
 pub(crate) use self::server::ProxyServerEngine;
 pub use self::server::{
     run_proxy_server, run_proxy_server_reverse, ProxyServerConfig, ReverseProxyServerConfig,
@@ -39,11 +42,11 @@ use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::time::Duration;
 
 /// 代理事件循环高精度 Pacer 唤醒定时器令牌（与 `LISTEN_TOKEN` / `WAKE_TOKEN` / `SHUTDOWN_PIPE_TOKEN` / `PROXY_DNS_WAKE_TOKEN` / `REVERSE_LISTEN_TOKEN` 严格隔离）。
-pub(super) const PROXY_TIMER_TOKEN: Token = Token(usize::MAX - 5);
+pub(crate) const PROXY_TIMER_TOKEN: Token = Token(usize::MAX - 5);
 
 /// Linux 高精度（hrtimer / 纳秒级）`timerfd` 唤醒器，解决 `mio` `epoll_wait` 毫秒级向上取整导致
 /// `quinn-proto` 1.6ms Pacer 周期过睡丢令牌的问题；非 Linux 平台自动零成本回退标准 `poll.poll()`。
-pub(super) struct FineTimer {
+pub(crate) struct FineTimer {
     #[cfg(target_os = "linux")]
     fd: std::os::unix::io::RawFd,
     #[cfg(target_os = "linux")]
@@ -52,7 +55,7 @@ pub(super) struct FineTimer {
 
 impl FineTimer {
     #[cfg(target_os = "linux")]
-    pub(super) fn new(registry: &Registry) -> Self {
+    pub(crate) fn new(registry: &Registry) -> Self {
         use mio::unix::SourceFd;
         use mio::Interest;
         let fd = unsafe {
@@ -78,12 +81,12 @@ impl FineTimer {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn new(_registry: &Registry) -> Self {
+    pub(crate) fn new(_registry: &Registry) -> Self {
         Self {}
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn arm_and_poll(
+    pub(crate) fn arm_and_poll(
         &mut self,
         poll: &mut Poll,
         events: &mut Events,
@@ -109,7 +112,7 @@ impl FineTimer {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn arm_and_poll(
+    pub(crate) fn arm_and_poll(
         &mut self,
         poll: &mut Poll,
         events: &mut Events,
@@ -119,7 +122,7 @@ impl FineTimer {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn drain(&mut self) {
+    pub(crate) fn drain(&mut self) {
         if self.fd >= 0 {
             let mut expirations: u64 = 0;
             let _ = unsafe {
@@ -134,7 +137,7 @@ impl FineTimer {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn drain(&mut self) {}
+    pub(crate) fn drain(&mut self) {}
 }
 
 #[cfg(target_os = "linux")]

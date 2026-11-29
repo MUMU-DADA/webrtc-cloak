@@ -298,8 +298,8 @@ pub fn generate_ephemeral_webrtc_cert() -> DtlsCertificate {
     cn_atv.extend_from_slice(&der_tlv(0x0C, b"WebRTC"));
     let name_dn = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &cn_atv)));
 
-    // Unbiased positive 16-byte serial (clear MSB only; avoid 0x00 leading byte without odd-LSB bias!)
-    let mut serial = [0u8; 16];
+    // Unbiased positive 8-byte (64-bit) serial matching libwebrtc SERIAL_RAND_BITS = 64
+    let mut serial = [0u8; 8];
     fill_random(&mut serial);
     serial[0] &= 0x7F;
     if serial[0] == 0 {

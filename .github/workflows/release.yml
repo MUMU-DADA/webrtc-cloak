@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.8.0)"
+        description: "Release tag (e.g. v0.9.0)"
         required: true
-        default: "v0.8.0"
+        default: "v0.9.0"
 
 permissions:
   contents: write
@@ -197,9 +197,9 @@ jobs:
           tag = sys.argv[1]
           notes = f"""## WebRTC-Cloak {tag}
 
-          Pure-Rust, zero-C-dependency RFC 7983 WebRTC (ICE STUN + Chrome/BoringSSL-aligned DTLS 1.3 `dimpl` + Dynamic RFC 8285 Dual-SSRC SRTP + Compound SRTCP) single-port UDP encapsulation and optional zero-loopback embedded proxy research prototype.
+          Pure-Rust, zero-C-dependency RFC 7983 WebRTC (ICE STUN + Chromium/BoringSSL-aligned DTLS 1.3 `dimpl` + `libwebrtc`-aligned `<= 1200B` Dual-SSRC SRTP + Compound SRTCP) single-port UDP encapsulation, zero-loopback embedded proxy, and single-trunk MPLS node orchestration research prototype.
 
-          > **Wire Compatibility**: `v0.8.0` is **100% wire-compatible with `v0.7.0` and `v0.7.1`** and can be upgraded independently. (Relative to `v0.6.x`, `v0.7+` requires upgrading both endpoints together; behind DNAT/port-forwarding, pass matching `--stun-scope <TAG>`.)
+          > **Wire Compatibility**: `v0.9.0` core tunnel and proxy modes (`client`, `server`, `relay`, `reverse`, `proxy`, `selftest`) are **100% wire-compatible with `v0.7.0`, `v0.7.1`, and `v0.8.0`** (vendored `quinn-proto` sends `1024B` `Initial` packets with automatic `1200B` PTO fallback, and clients verify `0x0101` STUN replies across both endpoint-scoped and migration keys), allowing zero-downtime rolling upgrades. (Relative to `v0.6.x`, `v0.7+` requires upgrading both endpoints together; behind DNAT/port-forwarding, pass matching `--stun-scope <TAG>`.)
 
           ### Included Platforms (16 OS / Arch Builds)
           - **Linux Static musl (zero libc/C dependency)**: `x86_64`, `aarch64`, `armv7hf`, `armv7`, `armhf`, `arm`, `armv5te`, `i686`, `riscv64`, `loongarch64`, `powerpc64le`
@@ -207,18 +207,21 @@ jobs:
           - **Windows (MSVC)**: `x86_64`, `arm64`, `i686`
           - **Checksums**: `SHA256SUMS.txt`
 
-          ### What's New in `v0.8.0` (100% wire-compatible with `v0.7.x`)
-          - **Zero-Decrypt Pass-Through Relay (`webrtc-cloak relay --upstream-mode passthrough`)**:
-            - Pure L4 IPv6↔IPv4 UDP forwarding with **zero decryption/encryption and zero PSK requirement** on the relay node (`--psk` optional), Linux `recvmmsg`/`sendmmsg` batching (`--udp-batch`), idle session GC, and bounded LRU eviction
-            - Pins an isolated connected upstream UDP socket per client source port, preserving full end-to-end client↔exit DTLS 1.3 + Dual-SSRC SRTP, `--lane-hunt` multi-port probing, and 0ms MBB rotation through the relay while cutting 1-vCPU relay load by ~3× (`~75% → ~25%`, `~3 MB` RSS)
-          - **Zero-Downtime `SIGHUP` Mode Hot-Switching (`--hot-config <PATH>`)**:
-            - **Zero-dependency hot-config parser** (`key=value` & flat JSON) + async-signal-safe Unix `SIGHUP` self-pipe wakeup (`RELOAD_PIPE_TOKEN`)
-            - **`relay` transitional `AB` dual-mode**: Live-switches between `passthrough`, `cloak`, and `bypass` (or changes upstream host/port/PSK) without ever closing the bound UDP listening port; existing sessions drain cleanly with 0 dropped packets while new flows immediately follow the updated policy, automatically dropping unused crypto state once drained (also supports `--passthrough-fallback` simultaneous dual-mode)
-            - **`proxy --client` in-process Make-Before-Break**: Never closes local SOCKS5 or `--tcp-forward` listeners; pre-warms a standby outer Cloak + inner QUIC tunnel in an isolated token slot, atomically promotes once `CtrlHello` is ready, drains in-flight TCP streams on the previous tunnel cleanly to completion, and auto-rolls back on handshake timeout (`--hot-switch-timeout`, default `12s`) with zero impact on live traffic
-          - **Camouflage-Preserving Embedded Proxy Performance Optimization**:
-            - Enabled `opt-level = 3` for `quinn-proto` and `bytes`
-            - Calibrated Brutal `CWND_BDP_GAIN` from `1.20` → `1.00` to align with `quinn-proto`'s built-in `1.25×` pacer (eliminating high-BDP `fq flows_plimit` tail drops)
-            - Added Linux `timerfd` nanosecond event-loop pacing wakeup (`PROXY_TIMER_TOKEN`) eliminating sub-millisecond `epoll_wait` rounding stalls, plus up to 16 strictly frame-separated video-frame bursts pipelined into a shared 32-pkt `sendmmsg` batch — improving high-RTT WAN throughput by `+37%` while preserving 100% WebRTC 1200B + `500..=979B` video-frame tail camouflage (`63/63` automated tests passing)
+          ### What's New in `v0.9.0` (100% wire-compatible with `v0.7.x` / `v0.8.0`)
+          - **Unified Multi-Channel Node Daemon (`webrtc-cloak node` + `ctl`) & Single-Trunk MPLS Multiplexing**:
+            - Declarative `node.conf` orchestrating `Edge` and `Relay` roles with anti-SSRF validation, Unix-socket `ctl <keygen|status|switch|rollback>`, and permanent client `LocalProxyFacade` listeners (`0-RST` connection-draining profile switches)
+            - `TrunkIngressHub` consolidates multiple concurrent `SOCKS5` / `tcp_forwards` circuits over **strictly one** outer WebRTC trunk per anchor, switched in $O(1)$ via `0xFFFB` MPLS labels across `TrunkRelay` (`LocalExit`, `Forward`, and `TrunkExitReverse` auto-rehoming)
+            - End-to-end **`A2-Lite` PFS** (`P-256` mutual ECDHE + `HKDF-SHA256` inner QUIC AEAD) keeps intermediate relays cryptographically blind to inner payloads, paired with water-filling VIP (`< 300B`) + DRR fairness (`CtrlRateUpdate`) and opt-in overseas zero-crypto **`PlainMPLS`** (`OVERSEAS <-> OVERSEAS` hard-gated in config)
+          - **Full-Stack Chromium BoringSSL & `libwebrtc` Camouflage Hardening**:
+            - **Colored `RelayPassthrough` NAT Hygiene & Anti-Amplification**: Auto-colors `--upstream-mode passthrough --psk`, drops cross-port STUN replays via `PassthroughTxidFilter` (`8192` cap, `25s` TTL, `+0` upstream socket allocations), and rewrites outbound `0x0101` STUN `XOR-MAPPED-ADDRESS` to the client's outer `peer_addr` (`64B` IPv4 ↔ `76B` IPv6, `0B` hidden relay IP leakage)
+            - **`<= 1200B` Video MTU Ceiling & `1024B` QUIC `Initial` (`patches/quinn-proto`)**: Lowered inner `MIN_INITIAL_SIZE` to `1024B` (with automatic `1200B` PTO fallback) + `DEFAULT_PROXY_INNER_MTU = 1128B` + `<= 1200B` outer SRTP ceiling (`0.00%` `> 1200B` packets on proxy/trunk flows)
+            - **Wall-Clock 90 kHz Video Clock, Authentic `P=1`/`M=1` & Idle Opus DTX**: Real-time 30/60 FPS wall-clock video timestamps (`1.00×` conservation vs `abs-send-time` at `800+ Mbps`), `0%` `0xB0` (`P=1`) on `PT=111` Opus and encoded video slices, `M=1` aligned onto short `180..1040B` frame-tail packets, `< 1 kbps` idle `PT=111` Opus DTX comfort noise on persistent tunnels, and `110..300ms` active TWCC cadence
+            - **BoringSSL DTLS 1.3 Framing & Zero-ICMP `LaneHunt`**: Added `psk_key_exchange_modes (0x002d)` and ChaCha-first TLS 1.2 compat suite order, switched non-Handshake DTLS 1.3 records (`70B Ack`, `22B Alert`) to unpadded `L=0` (`0x2B`), randomized 8B X.509 serials & 50/50 High-S/Low-S ECDSA, randomized Chromium host `local_pref` `PRIORITY`, and parked losing `LaneHunt` sockets in `850ms` `old_path_drains` (`0` WAN `ICMP Port Unreachable`)
+          - **High-BDP Pacing & Resilience Hardening**:
+            - Opt-in `--proxy-high-bdp` (`6/64/96 MiB` QUIC stream/connection windows + `64 KiB` read-ahead framing + `16 MiB` main UDP socket buffers), `180ms` post-idle Brutal ramp, deterministic QUIC stateless reset, 8B PN/key-gen tag in No-op QUIC crypto, `PortableAtomicU64` across all 32/64-bit targets, and `89/89` tests passing (`62/62` with `--no-default-features`)
+
+          ### Highlights from `v0.8.0`
+          - **Zero-Decrypt Pass-Through Relay (`webrtc-cloak relay --upstream-mode passthrough`)** & **Zero-Downtime `SIGHUP` Hot-Switching (`--hot-config <PATH>`)** across `relay` (`AB` dual-mode draining) and `proxy --client` (in-process Make-Before-Break), plus Linux `timerfd` nanosecond pacing wakeup and 16-frame pipelined `sendmmsg` batching (`+37%` high-RTT WAN throughput)
 
           ### Highlights from `v0.7.0` / `v0.7.1`
           - **Optional Zero-Loopback Embedded Hy2-Like Proxy (`webrtc-cloak proxy`, Cargo feature `embedded-proxy` default ON; omit via `--no-default-features`)**:

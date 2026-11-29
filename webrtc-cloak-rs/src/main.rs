@@ -4,7 +4,9 @@ mod bench_tools;
 mod bypass;
 mod client;
 mod constants;
+mod control;
 mod hot_reload;
+mod node;
 mod protocol;
 #[cfg(feature = "embedded-proxy")]
 mod proxy;
@@ -13,6 +15,7 @@ mod reverse;
 mod selftest;
 mod server;
 mod telemetry;
+mod trunk;
 mod udp_batch;
 
 use crate::bench_tools::{print_cpu_info, run_bench, run_loadgen, run_sink};
@@ -190,8 +193,10 @@ fn usage() -> ! {
          webrtc-cloak reverse --agent --server-host <IPv4|IPv6> --server-port 19643 --backend-host 127.0.0.1 --backend-port <PORT> (--psk <KEY> | --psk-file <PATH> | env WEBRTC_CLOAK_PSK) [--stun-scope <TAG>] [--cipher auto|aes-gcm|chacha20|blake2b] [--dtls-min-version 1.3|1.2|auto] [--lane-hunt] [--lane-probes 4] [--lane-rounds 3] [--lane-target-rtt <MS>] [--lane-cooldown 60] [--rotate-interval 0] [--rotate-bytes <MB>] [--keepalive 5] [--max-sessions 4096] [--mtu 1488] [--udp-batch 0] [--idle-timeout 120] [--status-file <PATH>] [--status-http 127.0.0.1:PORT] [--status-interval 5] [--no-dtls-decoy]\n  \
          webrtc-cloak bypass --listen-host 127.0.0.1 --listen-port 19543 --server-host <IPv4|IPv6> --server-port 19643 (--psk <KEY> | --psk-file <PATH> | env WEBRTC_CLOAK_PSK) [--stun-scope <TAG>] [--lane-probes 4] [--lane-rounds 3] [--lane-target-rtt <MS>] [--lane-cooldown 60] [--no-lane-hunt] [--rotate-interval 0] [--workers 1|auto] [--max-sessions 4096] [--mtu 1488] [--udp-batch 0] [--keepalive 5] [--idle-timeout 120] [--status-file <PATH>] [--status-http 127.0.0.1:PORT] [--status-interval 5]\n  \
          webrtc-cloak bypass --responder --listen-host 127.0.0.1 --listen-port 19643 (--psk <KEY> | --psk-file <PATH> | env WEBRTC_CLOAK_PSK) [--stun-scope <TAG>] [--workers 1|auto] [--mtu 1488] [--udp-batch 0] [--status-file <PATH>] [--status-http 127.0.0.1:PORT] [--status-interval 5]\n  \
-         webrtc-cloak proxy --client [--reverse --listen-host 0.0.0.0 --listen-port 19643 | --server-host <IPv4|IPv6> --server-port 19643] [--socks-listen 127.0.0.1:19548 | --no-socks] [--tcp-forward LOCAL=TARGET]... [--up 100Mbps] [--down 300Mbps] [--proxy-mtu <BYTES>] [--hot-config <PATH>] (--psk <KEY> | --psk-file <PATH> | env WEBRTC_CLOAK_PSK) [--stun-scope <TAG>] [--cipher auto|aes-gcm|chacha20|blake2b] [--dtls-min-version 1.3|1.2|auto] [--lane-hunt] [--lane-probes 4] [--lane-rounds 3] [--lane-target-rtt <MS>] [--lane-cooldown 60] [--rotate-interval 0] [--rotate-bytes <MB>] [--keepalive 5] [--mtu 1488] [--udp-batch 0] [--idle-timeout 120] [--status-file <PATH>] [--status-http 127.0.0.1:PORT] [--status-interval 5] [--no-dtls-decoy]\n  \
-         webrtc-cloak proxy --server [--reverse --server-host <IPv4|IPv6> --server-port 19643 | --listen-host 0.0.0.0 --listen-port 19643] [--max-up 500Mbps] [--max-down 500Mbps] [--proxy-mtu <BYTES>] [--acl-allow CIDR[:PORT]]... [--acl-deny CIDR[:PORT]]... [--allow-private] [--outbound-ipv4-only] (--psk <KEY> | --psk-file <PATH> | env WEBRTC_CLOAK_PSK) [--stun-scope <TAG>] [--cipher auto|aes-gcm|chacha20|blake2b] [--dtls-min-version 1.3|1.2|auto] [--lane-hunt] [--rotate-interval 0] [--rotate-bytes <MB>] [--keepalive 5] [--mtu 1488] [--udp-batch 0] [--idle-timeout 120] [--status-file <PATH>] [--status-http 127.0.0.1:PORT] [--status-interval 5] [--no-dtls-decoy]\n  \
+         webrtc-cloak proxy --client [--reverse --listen-host 0.0.0.0 --listen-port 19643 | --server-host <IPv4|IPv6> --server-port 19643] [--socks-listen 127.0.0.1:19548 | --no-socks] [--tcp-forward LOCAL=TARGET]... [--up 100Mbps] [--down 300Mbps] [--proxy-mtu <BYTES>] [--proxy-high-bdp] [--hot-config <PATH>] (--psk <KEY> | --psk-file <PATH> | env WEBRTC_CLOAK_PSK) [--stun-scope <TAG>] [--cipher auto|aes-gcm|chacha20|blake2b] [--dtls-min-version 1.3|1.2|auto] [--lane-hunt] [--lane-probes 4] [--lane-rounds 3] [--lane-target-rtt <MS>] [--lane-cooldown 60] [--rotate-interval 0] [--rotate-bytes <MB>] [--keepalive 5] [--mtu 1488] [--udp-batch 0] [--idle-timeout 120] [--status-file <PATH>] [--status-http 127.0.0.1:PORT] [--status-interval 5] [--no-dtls-decoy]\n  \
+         webrtc-cloak proxy --server [--reverse --server-host <IPv4|IPv6> --server-port 19643 | --listen-host 0.0.0.0 --listen-port 19643] [--max-up 500Mbps] [--max-down 500Mbps] [--proxy-mtu <BYTES>] [--proxy-high-bdp] [--acl-allow CIDR[:PORT]]... [--acl-deny CIDR[:PORT]]... [--allow-private] [--outbound-ipv4-only] (--psk <KEY> | --psk-file <PATH> | env WEBRTC_CLOAK_PSK) [--stun-scope <TAG>] [--cipher auto|aes-gcm|chacha20|blake2b] [--dtls-min-version 1.3|1.2|auto] [--lane-hunt] [--rotate-interval 0] [--rotate-bytes <MB>] [--keepalive 5] [--mtu 1488] [--udp-batch 0] [--idle-timeout 120] [--status-file <PATH>] [--status-http 127.0.0.1:PORT] [--status-interval 5] [--no-dtls-decoy]\n  \
+         webrtc-cloak node -c <NODE.CONF> [--ctl-sock <UNIX_SOCK>]\n  \
+         webrtc-cloak ctl <keygen|status|switch|rollback> [OPTIONS]\n  \
          webrtc-cloak bench [count] [payload_bytes] [all|aes-gcm|chacha20|blake2b]\n  \
          webrtc-cloak selftest --server-host <IP|HOST> [--server-port 19643] (--psk <KEY> | --psk-file <PATH> | env WEBRTC_CLOAK_PSK) [--stun-scope <TAG>] [--cipher auto|aes-gcm|chacha20|blake2b] [--dtls-min-version 1.3|1.2|auto] [--mtu 1488] [--count 20] [--no-probe] [--no-color] [--json]\n  \
          webrtc-cloak selftest [--local] [--cipher auto|aes-gcm|chacha20|blake2b] [--dtls-min-version 1.3|1.2|auto] [--mtu 1488] [--no-color] [--json]"
@@ -1035,6 +1040,7 @@ fn run() -> Result<(), pico_args::Error> {
                     .opt_value_from_fn("--max-down", parse_bandwidth_bps)?
                     .unwrap_or(DEFAULT_PROXY_MAX_BPS);
                 let proxy_mtu: Option<u16> = args.opt_value_from_str("--proxy-mtu")?;
+                let high_bdp = args.contains("--proxy-high-bdp");
                 let acl_allow: Vec<AclRule> = args.values_from_fn("--acl-allow", AclRule::parse)?;
                 let acl_deny: Vec<AclRule> = args.values_from_fn("--acl-deny", AclRule::parse)?;
                 let allow_private = args.contains("--allow-private");
@@ -1072,6 +1078,7 @@ fn run() -> Result<(), pico_args::Error> {
                         outbound_ipv4_only,
                     },
                     proxy_mtu,
+                    high_bdp,
                 }) {
                     eprintln!("proxy server error: {}", e);
                     process::exit(1);
@@ -1088,6 +1095,7 @@ fn run() -> Result<(), pico_args::Error> {
                     .opt_value_from_fn("--max-down", parse_bandwidth_bps)?
                     .unwrap_or(DEFAULT_PROXY_MAX_BPS);
                 let proxy_mtu: Option<u16> = args.opt_value_from_str("--proxy-mtu")?;
+                let high_bdp = args.contains("--proxy-high-bdp");
                 let acl_allow: Vec<AclRule> = args.values_from_fn("--acl-allow", AclRule::parse)?;
                 let acl_deny: Vec<AclRule> = args.values_from_fn("--acl-deny", AclRule::parse)?;
                 let allow_private = args.contains("--allow-private");
@@ -1168,6 +1176,7 @@ fn run() -> Result<(), pico_args::Error> {
                         outbound_ipv4_only,
                     },
                     proxy_mtu,
+                    high_bdp,
                 }) {
                     eprintln!("proxy reverse server error: {}", e);
                     process::exit(1);
@@ -1191,6 +1200,7 @@ fn run() -> Result<(), pico_args::Error> {
                     .opt_value_from_fn("--down", parse_bandwidth_bps)?
                     .unwrap_or(DEFAULT_PROXY_DOWN_BPS);
                 let proxy_mtu: Option<u16> = args.opt_value_from_str("--proxy-mtu")?;
+                let high_bdp = args.contains("--proxy-high-bdp");
                 let wire_audit_file: Option<String> =
                     args.opt_value_from_str("--wire-audit-file")?;
                 let socks_listen = if no_socks {
@@ -1235,6 +1245,7 @@ fn run() -> Result<(), pico_args::Error> {
                     up_bps,
                     down_bps,
                     proxy_mtu,
+                    high_bdp,
                 }) {
                     eprintln!("proxy reverse client error: {}", e);
                     process::exit(1);
@@ -1256,6 +1267,7 @@ fn run() -> Result<(), pico_args::Error> {
                     .opt_value_from_fn("--down", parse_bandwidth_bps)?
                     .unwrap_or(DEFAULT_PROXY_DOWN_BPS);
                 let proxy_mtu: Option<u16> = args.opt_value_from_str("--proxy-mtu")?;
+                let high_bdp = args.contains("--proxy-high-bdp");
                 let rotate_interval_secs: u64 =
                     args.opt_value_from_str("--rotate-interval")?.unwrap_or(0);
                 let rotate_bytes_mb: Option<u64> = args.opt_value_from_str("--rotate-bytes")?;
@@ -1346,6 +1358,7 @@ fn run() -> Result<(), pico_args::Error> {
                     up_bps,
                     down_bps,
                     proxy_mtu,
+                    high_bdp,
                     hot_config_path,
                     reload_trigger: None,
                     hot_switch_timeout_secs,
@@ -1359,6 +1372,18 @@ fn run() -> Result<(), pico_args::Error> {
         "proxy" => {
             eprintln!("This binary was built without the 'embedded-proxy' feature.");
             process::exit(2);
+        }
+        "node" => {
+            if let Err(e) = crate::control::cli::run_node_command(args) {
+                eprintln!("node error: {}", e);
+                process::exit(1);
+            }
+        }
+        "ctl" => {
+            if let Err(e) = crate::control::cli::run_ctl_command(args) {
+                eprintln!("ctl error: {}", e);
+                process::exit(1);
+            }
         }
         _ => usage(),
     }

@@ -19,9 +19,10 @@ pub use stun::build_stun_success_response;
 pub use stun::{
     build_bypass_stun_request, build_ice_stun_request, build_ice_stun_request_with_key,
     build_stun_success_response_with_key, compute_handover_proof, derive_ice_migration_key,
-    derive_stun_scope_key, derive_stun_scope_key_for, make_fresh_stun_txid, parse_stun,
-    parse_stun_with_key, peek_stun_request_username, set_global_stun_scope, stun_hmac_key,
-    SessionIceParams,
+    derive_profile_stun_verify_key, derive_stun_scope_key, derive_stun_scope_key_for,
+    make_fresh_stun_txid, parse_stun, parse_stun_success_dual_key, parse_stun_with_key,
+    peek_stun_request_username, rewrite_stun_success_xor_mapped, set_global_stun_scope,
+    stun_hmac_key, verify_stun_request_fast, SessionIceParams,
 };
 
 use std::sync::atomic::{AtomicBool, Ordering};

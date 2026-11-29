@@ -67,15 +67,19 @@ impl BrutalRateHandle {
 pub const MIN_BRUTAL_BYTES_PER_SEC: u64 = 64 * 1024;
 /// 滑动丢包统计窗口槽位数（秒）。
 const PKT_INFO_SLOTS: usize = 5;
-/// 启用丢包率补偿的最小样本包数阈值（避免冷启动偶发丢包误放大）。
-const MIN_SAMPLE_COUNT: u64 = 20;
+/// 启用丢包率补偿的最小样本字节数阈值（24 KiB ≈ 20 个 1200B 报文，避免冷启动偶发丢包误放大）。
+const MIN_SAMPLE_BYTES: u64 = 24 * 1024;
 /// 最低 ACK 比率下限（0.70 => 最多补偿 30% 丢包，约 1.43x 发包速率，防黑洞放大风暴）。
 const DEFAULT_MIN_ACK_RATE: f64 = 0.70;
 /// 拥塞窗口相对有效 BDP 的弹性系数（quinn-proto 内置 Pacer 已固定按 1.25× cwnd/rtt 放行，
-/// 取 1.00 可精确得到 1.25× 目标速率的线速上限，覆盖 SRTP/QUIC 封装与抖动裕量且避免 1.50× 过冲打爆出口 fq 队列）。
+/// 默认取 1.00 可精确得到 1.25× 目标速率的线速上限，覆盖 SRTP/QUIC 封装与抖动裕量且避免过冲出口队列）。
 const CWND_BDP_GAIN: f64 = 1.00;
-/// 单连接最大拥塞窗口硬上限（32 MiB）。
+/// 高 BDP 模式（`--proxy-high-bdp`）下的弹性系数：吸收 12ms ACK 聚合延迟与跨洋 RTT 波动，避免 cwnd 欠载。
+const HIGH_BDP_CWND_GAIN: f64 = 1.12;
+/// 默认单连接最大拥塞窗口硬上限（32 MiB）。
 const MAX_CWND_BYTES: u64 = 32 * 1024 * 1024;
+/// 高 BDP 模式单连接最大拥塞窗口硬上限（64 MiB）。
+const HIGH_BDP_MAX_CWND_BYTES: u64 = 64 * 1024 * 1024;
 /// 冷启动首包未测出 RTT 前的默认估计 RTT（毫秒）。
 const DEFAULT_INITIAL_RTT_MS: u64 = 80;
 
@@ -94,6 +98,8 @@ struct PktSlot {
 pub struct BrutalConfig {
     default_bytes_per_sec: u64,
     min_ack_rate: f64,
+    cwnd_bdp_gain: f64,
+    max_cwnd_bytes: u64,
     last_rate_handle: Mutex<Option<Arc<BrutalRateHandle>>>,
 }
 
@@ -102,8 +108,21 @@ impl BrutalConfig {
         Self {
             default_bytes_per_sec: default_bytes_per_sec.max(MIN_BRUTAL_BYTES_PER_SEC),
             min_ack_rate: DEFAULT_MIN_ACK_RATE,
+            cwnd_bdp_gain: CWND_BDP_GAIN,
+            max_cwnd_bytes: MAX_CWND_BYTES,
             last_rate_handle: Mutex::new(None),
         }
+    }
+
+    pub fn with_high_bdp(mut self, high_bdp: bool) -> Self {
+        if high_bdp {
+            self.cwnd_bdp_gain = HIGH_BDP_CWND_GAIN;
+            self.max_cwnd_bytes = HIGH_BDP_MAX_CWND_BYTES;
+        } else {
+            self.cwnd_bdp_gain = CWND_BDP_GAIN;
+            self.max_cwnd_bytes = MAX_CWND_BYTES;
+        }
+        self
     }
 
     #[allow(dead_code)]
@@ -129,9 +148,11 @@ impl ControllerFactory for BrutalConfig {
         if let Ok(mut guard) = self.last_rate_handle.lock() {
             *guard = Some(Arc::clone(&rate_handle));
         }
-        Box::new(BrutalController::new(
+        Box::new(BrutalController::new_with_limits(
             rate_handle,
             self.min_ack_rate,
+            self.cwnd_bdp_gain,
+            self.max_cwnd_bytes,
             now,
             current_mtu,
         ))
@@ -142,28 +163,55 @@ impl ControllerFactory for BrutalConfig {
 pub struct BrutalController {
     target_bytes_per_sec: Arc<BrutalRateHandle>,
     min_ack_rate: f64,
+    cwnd_bdp_gain: f64,
+    max_cwnd_bytes: u64,
     epoch: Instant,
     current_mtu: u16,
     last_rtt: Duration,
     slots: [PktSlot; PKT_INFO_SLOTS],
     cached_ack_rate: f64,
+    last_sent_at: Option<Instant>,
+    burst_ramp_start: Option<Instant>,
 }
 
 impl BrutalController {
+    #[cfg(test)]
     pub fn new(
         target_bytes_per_sec: Arc<BrutalRateHandle>,
         min_ack_rate: f64,
         now: Instant,
         current_mtu: u16,
     ) -> Self {
+        Self::new_with_limits(
+            target_bytes_per_sec,
+            min_ack_rate,
+            CWND_BDP_GAIN,
+            MAX_CWND_BYTES,
+            now,
+            current_mtu,
+        )
+    }
+
+    pub fn new_with_limits(
+        target_bytes_per_sec: Arc<BrutalRateHandle>,
+        min_ack_rate: f64,
+        cwnd_bdp_gain: f64,
+        max_cwnd_bytes: u64,
+        now: Instant,
+        current_mtu: u16,
+    ) -> Self {
         Self {
             target_bytes_per_sec,
             min_ack_rate: min_ack_rate.clamp(0.50, 1.0),
+            cwnd_bdp_gain: cwnd_bdp_gain.clamp(0.80, 1.50),
+            max_cwnd_bytes: max_cwnd_bytes.max(MAX_CWND_BYTES),
             epoch: now,
-            current_mtu: current_mtu.max(1200),
+            current_mtu: current_mtu.max(1080),
             last_rtt: Duration::from_millis(DEFAULT_INITIAL_RTT_MS),
             slots: [PktSlot::default(); PKT_INFO_SLOTS],
             cached_ack_rate: 1.0,
+            last_sent_at: None,
+            burst_ramp_start: None,
         }
     }
 
@@ -172,18 +220,18 @@ impl BrutalController {
         now.saturating_duration_since(self.epoch).as_secs() + 1
     }
 
-    fn record_outcome(&mut self, now: Instant, acked_pkts: u64, lost_pkts: u64) {
+    fn record_outcome(&mut self, now: Instant, acked_bytes: u64, lost_bytes: u64) {
         let sec = self.slot_sec(now);
         let idx = (sec as usize) % PKT_INFO_SLOTS;
         if self.slots[idx].sec != sec {
             self.slots[idx] = PktSlot {
                 sec,
-                acked: acked_pkts,
-                lost: lost_pkts,
+                acked: acked_bytes,
+                lost: lost_bytes,
             };
         } else {
-            self.slots[idx].acked = self.slots[idx].acked.saturating_add(acked_pkts);
-            self.slots[idx].lost = self.slots[idx].lost.saturating_add(lost_pkts);
+            self.slots[idx].acked = self.slots[idx].acked.saturating_add(acked_bytes);
+            self.slots[idx].lost = self.slots[idx].lost.saturating_add(lost_bytes);
         }
         self.refresh_ack_rate(sec);
     }
@@ -199,7 +247,7 @@ impl BrutalController {
             }
         }
         let total = total_acked.saturating_add(total_lost);
-        if total < MIN_SAMPLE_COUNT {
+        if total < MIN_SAMPLE_BYTES {
             self.cached_ack_rate = 1.0;
         } else {
             let raw = total_acked as f64 / total as f64;
@@ -213,7 +261,21 @@ impl BrutalController {
             .target_bytes_per_sec
             .load()
             .max(MIN_BRUTAL_BYTES_PER_SEC);
-        (target as f64) / self.cached_ack_rate.clamp(self.min_ack_rate, 1.0)
+        let base = (target as f64) / self.cached_ack_rate.clamp(self.min_ack_rate, 1.0);
+        // Post-idle 180ms BWE ramp (30% -> 100%) eliminates synthetic 0ms 0->450Mbps step functions
+        // after >=3s silence while reaching 100.0% full Brutal rate within <0.2s.
+        let ramp = match (self.burst_ramp_start, self.last_sent_at) {
+            (Some(start), Some(last)) => {
+                let elapsed_ms = last.saturating_duration_since(start).as_secs_f64() * 1000.0;
+                if elapsed_ms >= 180.0 {
+                    1.0
+                } else {
+                    (0.30 + 0.70 * (elapsed_ms / 180.0)).clamp(0.30, 1.0)
+                }
+            }
+            _ => 1.0,
+        };
+        base * ramp
     }
 
     #[cfg(test)]
@@ -221,27 +283,33 @@ impl BrutalController {
         if !rtt.is_zero() {
             self.last_rtt = rtt;
         }
-        let mtu = u64::from(self.current_mtu).max(1);
-        let pkts = bytes.div_ceil(mtu).max(1);
-        self.record_outcome(now, pkts, 0);
+        self.record_outcome(now, bytes.max(1), 0);
     }
 
     #[inline]
     fn compute_cwnd(&self) -> u64 {
         let min_cwnd = u64::from(self.current_mtu) * 10;
-        let rtt_secs = self.last_rtt.as_secs_f64().clamp(0.005, 2.0);
-        let bdp_bytes = self.effective_bytes_per_sec() * rtt_secs * CWND_BDP_GAIN;
+        let rtt_secs = self.last_rtt.as_secs_f64().clamp(0.001, 2.0);
+        let bdp_bytes = self.effective_bytes_per_sec() * rtt_secs * self.cwnd_bdp_gain;
         let raw = if bdp_bytes.is_finite() && bdp_bytes > 0.0 {
             bdp_bytes.round() as u64
         } else {
             min_cwnd
         };
-        raw.clamp(min_cwnd, MAX_CWND_BYTES)
+        raw.clamp(min_cwnd, self.max_cwnd_bytes)
     }
 }
 
 impl Controller for BrutalController {
-    fn on_sent(&mut self, _now: Instant, _bytes: u64, _last_packet_number: u64) {}
+    fn on_sent(&mut self, now: Instant, _bytes: u64, _last_packet_number: u64) {
+        let restart_ramp = self
+            .last_sent_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(3));
+        if restart_ramp {
+            self.burst_ramp_start = Some(now);
+        }
+        self.last_sent_at = Some(now);
+    }
 
     fn on_ack(
         &mut self,
@@ -255,9 +323,7 @@ impl Controller for BrutalController {
         if !r.is_zero() {
             self.last_rtt = r;
         }
-        let mtu = u64::from(self.current_mtu).max(1);
-        let pkts = bytes.div_ceil(mtu).max(1);
-        self.record_outcome(now, pkts, 0);
+        self.record_outcome(now, bytes.max(1), 0);
     }
 
     fn on_end_acks(
@@ -279,13 +345,11 @@ impl Controller for BrutalController {
         if lost_bytes == 0 {
             return;
         }
-        let mtu = u64::from(self.current_mtu).max(1);
-        let lost_pkts = lost_bytes.div_ceil(mtu).max(1);
-        self.record_outcome(now, 0, lost_pkts);
+        self.record_outcome(now, 0, lost_bytes);
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
-        self.current_mtu = new_mtu.max(1200);
+        self.current_mtu = new_mtu.max(1080);
     }
 
     fn window(&self) -> u64 {

@@ -16,7 +16,7 @@ use crate::constants::{
     outer_udp_hdr_len, worker_udp_recv_buf_len, worker_udp_write_buf_len, SharedPoll,
     CLOSING_DRAIN_MS, CTRL_FRAME_BUF_LEN, DTLS_IO_BUF_LEN, LISTEN_TOKEN, MAX_INNER_UDP_LEN,
     MIN_WIRE_UDP_MTU, MIO_EVENTS_CAP, PEER_CONSENT_TIMEOUT, PROBE_IO_BUF_LEN, REV_OP_FLOW_CLOSE,
-    SOCK_BUF_8MIB, SRTCP_ACTIVE_MEDIA_WINDOW_SECS, SRTCP_IDLE_MAX_MS, SRTCP_IDLE_MIN_MS,
+    SOCK_BUF_16MIB, SRTCP_ACTIVE_MEDIA_WINDOW_SECS, SRTCP_IDLE_MAX_MS, SRTCP_IDLE_MIN_MS,
     SRTCP_LONG_TRICKLE_MAX_MS, SRTCP_LONG_TRICKLE_MIN_MS, SRTCP_TRICKLE_MAX_MS,
     SRTCP_TRICKLE_MIN_MS, TELEMETRY_DEFAULT_INTERVAL_SECS, TRICKLE_RATE_15S_BYTES,
     TRICKLE_WINDOW_15S_SECS, WAKE_TOKEN, WORKER_ACTIVE_POLL_SECS, WORKER_IDLE_POLL_SECS,
@@ -27,6 +27,11 @@ use crate::protocol::{
     register_shutdown_poll, stun_hmac_key, CertCache, CpuAccelInfo, DtlsConfigPool,
 };
 use crate::telemetry::{TelemetryHub, WorkerSnapshot};
+use crate::trunk::plain::{
+    derive_plain_mpls_ctrl_key, derive_plain_mpls_token, encode_plain_mpls_auth_ctrl_into,
+    encode_plain_mpls_into, PlainMplsCtrlReplayWindow, PLAIN_MPLS_KIND_DATA,
+    PLAIN_MPLS_PEER_TIMEOUT, PLAIN_MPLS_TOKEN_LEN,
+};
 use crate::udp_batch::{is_udp_batch_active, UdpRecvBatch, UdpSendBatch};
 use dimpl::ProtocolVersion;
 use mio::net::UdpSocket as MioUdpSocket;
@@ -45,12 +50,27 @@ const SERVER_LONG_TRICKLE_SECS: u64 = 60;
 const SERVER_BYE_TO_CLOSE_NOTIFY_MIN_MS: u64 = 18;
 const SERVER_BYE_TO_CLOSE_NOTIFY_MAX_MS: u64 = 95;
 
+/// 海外纯 MPLS 干线轻量化会话（零外层加解密，仅记录对端地址与活跃保活时间）。
+pub(super) struct PlainMplsSession {
+    pub(super) peer_addr: SocketAddr,
+    pub(super) last_rx: Instant,
+    pub(super) ctrl_replay: PlainMplsCtrlReplayWindow,
+    pub(super) rx_pkts: u64,
+    pub(super) rx_bytes: u64,
+    pub(super) tx_pkts: u64,
+    pub(super) tx_bytes: u64,
+}
+
 pub(crate) struct ServerWorker {
     pub(super) worker_id: usize,
     pub(super) cfg: ServerConfig,
     pub(super) poll: SharedPoll,
     pub(super) relay: RelayState,
     pub(crate) listen_sock: MioUdpSocket,
+    pub(super) plain_mpls_token: Option<[u8; PLAIN_MPLS_TOKEN_LEN]>,
+    pub(super) plain_mpls_ctrl_key: Option<[u8; 32]>,
+    pub(super) plain_sessions: HashMap<Token, PlainMplsSession>,
+    pub(super) plain_tok_by_peer: HashMap<SocketAddr, Token>,
     pub(super) sessions_by_token: HashMap<Token, ServerSession>,
     pub(super) token_by_peer: HashMap<SocketAddr, Token>,
     pub(super) token_by_ufrag: HashMap<String, Token>,
@@ -90,6 +110,7 @@ pub(crate) struct ServerWorker {
     pub(super) last_telemetry: Instant,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_server_worker(
     worker_id: usize,
     cfg: ServerConfig,
@@ -140,7 +161,7 @@ impl ServerWorker {
         poll: SharedPoll,
         telemetry: Option<Arc<TelemetryHub>>,
     ) -> std::io::Result<Self> {
-        let mut listen_sock = make_udp_socket(cfg.listen_addr, None, reuse_port, SOCK_BUF_8MIB)?;
+        let mut listen_sock = make_udp_socket(cfg.listen_addr, None, reuse_port, SOCK_BUF_16MIB)?;
         poll.registry()
             .register(&mut listen_sock, listen_token, Interest::READABLE)?;
         Self::new_with_bound_socket(
@@ -223,6 +244,10 @@ impl ServerWorker {
                 ..Default::default()
             },
             listen_sock,
+            plain_mpls_token: None,
+            plain_mpls_ctrl_key: None,
+            plain_sessions: HashMap::new(),
+            plain_tok_by_peer: HashMap::new(),
             sessions_by_token: HashMap::new(),
             token_by_peer: HashMap::new(),
             token_by_ufrag: HashMap::new(),
@@ -260,9 +285,20 @@ impl ServerWorker {
         })
     }
 
-    #[cfg(feature = "embedded-proxy")]
     pub(crate) fn set_persistent_tunnel(&mut self, enabled: bool) {
         self.persistent_tunnel = enabled;
+    }
+
+    /// 启用/关闭同端口海外 Plain MPLS 入站支持（默认关闭；仅海外节点显式开启）。
+    pub(crate) fn set_plain_mpls_enabled(&mut self, enabled: bool) {
+        self.plain_mpls_token = enabled.then(|| derive_plain_mpls_token(&self.cfg.psk));
+        self.plain_mpls_ctrl_key = enabled.then(|| derive_plain_mpls_ctrl_key(&self.cfg.psk));
+    }
+
+    pub(crate) fn reset_plain_session_replay(&mut self, tok: Token) {
+        if let Some(ps) = self.plain_sessions.get_mut(&tok) {
+            ps.ctrl_replay = PlainMplsCtrlReplayWindow::new();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -326,7 +362,7 @@ impl ServerWorker {
 
     #[inline]
     pub(crate) fn has_live_sessions(&self) -> bool {
-        !self.sessions_by_token.is_empty()
+        !self.sessions_by_token.is_empty() || !self.plain_sessions.is_empty()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -787,6 +823,25 @@ impl ServerWorker {
                 );
             }
         }
+        if !self.plain_sessions.is_empty() {
+            let mut dead_plain = Vec::new();
+            for (&tok, ps) in &self.plain_sessions {
+                if now.saturating_duration_since(ps.last_rx) > PLAIN_MPLS_PEER_TIMEOUT {
+                    dead_plain.push(tok);
+                }
+            }
+            for tok in dead_plain {
+                if let Some(ps) = self.plain_sessions.remove(&tok) {
+                    self.closed_tx_bytes = self.closed_tx_bytes.saturating_add(ps.tx_bytes);
+                    self.closed_rx_bytes = self.closed_rx_bytes.saturating_add(ps.rx_bytes);
+                    self.closed_tx_pkts = self.closed_tx_pkts.saturating_add(ps.tx_pkts);
+                    self.closed_rx_pkts = self.closed_rx_pkts.saturating_add(ps.rx_pkts);
+                    if self.plain_tok_by_peer.get(&ps.peer_addr) == Some(&tok) {
+                        self.plain_tok_by_peer.remove(&ps.peer_addr);
+                    }
+                }
+            }
+        }
         wait
     }
 
@@ -813,7 +868,7 @@ impl ServerWorker {
         if sess.state == ServerState::Ready {
             sess.last_data_active = now;
         }
-        let wn = sess.cipher.as_mut()?.wrap_into(plaintext, slot)?;
+        let wn = sess.cipher.as_mut()?.wrap_into_at(plaintext, slot, now)?;
         self.audit.record(1, &slot[..wn]);
         Some((wn, sess.peer_addr))
     }
@@ -906,6 +961,11 @@ impl ServerWorker {
         if plaintext.is_empty() || plaintext.len() > MAX_INNER_UDP_LEN {
             return None;
         }
+        if let (Some(auth_tok), Some(ps)) = (self.plain_mpls_token, self.plain_sessions.get(&tok)) {
+            let wn =
+                encode_plain_mpls_into(&auth_tok, PLAIN_MPLS_KIND_DATA, flow_id, plaintext, slot)?;
+            return Some((wn, ps.peer_addr));
+        }
         let sess = self.sessions_by_token.get_mut(&tok)?;
         if sess.state != ServerState::Ready {
             return None;
@@ -914,14 +974,114 @@ impl ServerWorker {
         let wn = sess
             .cipher
             .as_mut()?
-            .wrap_reverse_data_into(flow_id, plaintext, slot)?;
+            .wrap_reverse_data_into_at(flow_id, plaintext, slot, now)?;
         self.audit.record(1, &slot[..wn]);
         Some((wn, sess.peer_addr))
+    }
+
+    /// 同会话 `tok` 热路径批量加密封装并经 `sendmmsg` 刷出：
+    /// 单次查表锁定会话 cipher / Plain MPLS 状态，消除逐包哈希查表、`clock_gettime` 与重复统计更新。
+    #[cfg(feature = "embedded-proxy")]
+    pub(crate) fn send_reverse_batch_for_tok<'a, I>(
+        &mut self,
+        tok: Token,
+        pkts: I,
+        batch: &mut UdpSendBatch,
+        now: Instant,
+    ) -> usize
+    where
+        I: IntoIterator<Item = (u32, &'a [u8])>,
+    {
+        if let (Some(auth_tok), Some(ps)) =
+            (self.plain_mpls_token, self.plain_sessions.get_mut(&tok))
+        {
+            let peer_addr = ps.peer_addr;
+            let mut total_pkts = 0usize;
+            let mut total_bytes = 0u64;
+            for (flow_id, plaintext) in pkts {
+                if plaintext.is_empty() || plaintext.len() > MAX_INNER_UDP_LEN {
+                    continue;
+                }
+                if batch.is_full() {
+                    let (sp, sb) = batch.flush_to(&self.listen_sock);
+                    total_pkts += sp;
+                    total_bytes += sb;
+                }
+                if let Some(slot) = batch.next_slot_mut() {
+                    if let Some(wn) = encode_plain_mpls_into(
+                        &auth_tok,
+                        PLAIN_MPLS_KIND_DATA,
+                        flow_id,
+                        plaintext,
+                        slot,
+                    ) {
+                        batch.commit_slot(wn, plaintext.len() as u64, Some(peer_addr));
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let (sp, sb) = batch.flush_to(&self.listen_sock);
+                total_pkts += sp;
+                total_bytes += sb;
+            }
+            if total_pkts > 0 {
+                ps.tx_pkts += total_pkts as u64;
+                ps.tx_bytes += total_bytes;
+            }
+            return total_pkts;
+        }
+
+        let Some(sess) = self.sessions_by_token.get_mut(&tok) else {
+            return 0;
+        };
+        if sess.state != ServerState::Ready {
+            return 0;
+        }
+        let Some(cipher) = sess.cipher.as_mut() else {
+            return 0;
+        };
+        sess.last_data_active = now;
+        let peer_addr = sess.peer_addr;
+        let mut total_pkts = 0usize;
+        let mut total_bytes = 0u64;
+
+        for (flow_id, plaintext) in pkts {
+            if plaintext.is_empty() || plaintext.len() > MAX_INNER_UDP_LEN {
+                continue;
+            }
+            if batch.is_full() {
+                let (sp, sb) = batch.flush_to(&self.listen_sock);
+                total_pkts += sp;
+                total_bytes += sb;
+            }
+            if let Some(slot) = batch.next_slot_mut() {
+                if let Some(wn) = cipher.wrap_reverse_data_into_at(flow_id, plaintext, slot, now) {
+                    self.audit.record(1, &slot[..wn]);
+                    batch.commit_slot(wn, plaintext.len() as u64, Some(peer_addr));
+                }
+            }
+        }
+        if !batch.is_empty() {
+            let (sp, sb) = batch.flush_to(&self.listen_sock);
+            total_pkts += sp;
+            total_bytes += sb;
+        }
+        if total_pkts > 0 {
+            sess.tx_pkts += total_pkts as u64;
+            sess.tx_bytes += total_bytes;
+            record_server_media_bytes(sess, now, total_bytes);
+        }
+        total_pkts
     }
 
     #[inline]
     pub(crate) fn record_reverse_tx(&mut self, tok: Token, pkts: usize, bytes: u64, now: Instant) {
         if pkts == 0 {
+            return;
+        }
+        if let Some(ps) = self.plain_sessions.get_mut(&tok) {
+            ps.tx_pkts += pkts as u64;
+            ps.tx_bytes += bytes;
             return;
         }
         if let Some(sess) = self.sessions_by_token.get_mut(&tok) {
@@ -933,6 +1093,22 @@ impl ServerWorker {
         }
     }
 
+    /// 经由主监听套接字批量 `sendmmsg` 刷出反向/干线回程包（同时支持 SRTP 与海外 Plain MPLS）。
+    #[inline]
+    pub(crate) fn flush_reverse_data_batch(
+        &mut self,
+        batch: &mut UdpSendBatch,
+        tok: Token,
+        now: Instant,
+    ) -> usize {
+        if batch.is_empty() {
+            return 0;
+        }
+        let (sp, sb) = batch.flush_to(&self.listen_sock);
+        self.record_reverse_tx(tok, sp, sb, now);
+        sp
+    }
+
     pub(crate) fn send_reverse_data_single(
         &mut self,
         tok: Token,
@@ -941,6 +1117,28 @@ impl ServerWorker {
         now: Instant,
     ) -> bool {
         if plaintext.is_empty() || plaintext.len() > MAX_INNER_UDP_LEN {
+            return false;
+        }
+        if let (Some(auth_tok), Some(ps)) =
+            (self.plain_mpls_token, self.plain_sessions.get_mut(&tok))
+        {
+            if let Some(wn) = encode_plain_mpls_into(
+                &auth_tok,
+                PLAIN_MPLS_KIND_DATA,
+                flow_id,
+                plaintext,
+                &mut self.wbuf,
+            ) {
+                if self
+                    .listen_sock
+                    .send_to(&self.wbuf[..wn], ps.peer_addr)
+                    .is_ok()
+                {
+                    ps.tx_pkts += 1;
+                    ps.tx_bytes += plaintext.len() as u64;
+                    return true;
+                }
+            }
             return false;
         }
         let Some(sess) = self.sessions_by_token.get_mut(&tok) else {
@@ -969,6 +1167,69 @@ impl ServerWorker {
             record_server_media_bytes(sess, now, sent);
         }
         sent > 0
+    }
+
+    pub(crate) fn send_reverse_ctrl_single(&mut self, tok: Token, payload: &[u8]) -> bool {
+        if payload.is_empty() || payload.len() > 1200 {
+            return false;
+        }
+        if let (Some(auth_tok), Some(ctrl_key), Some(ps)) = (
+            self.plain_mpls_token,
+            self.plain_mpls_ctrl_key,
+            self.plain_sessions.get_mut(&tok),
+        ) {
+            let mut cbuf = [0u8; crate::constants::PROBE_IO_BUF_LEN];
+            if let Some(wn) =
+                encode_plain_mpls_auth_ctrl_into(&auth_tok, &ctrl_key, payload, &mut cbuf)
+            {
+                if self.listen_sock.send_to(&cbuf[..wn], ps.peer_addr).is_ok() {
+                    ps.tx_pkts += 1;
+                    return true;
+                }
+            }
+            return false;
+        }
+        let Some(sess) = self.sessions_by_token.get_mut(&tok) else {
+            return false;
+        };
+        if sess.state != ServerState::Ready {
+            return false;
+        }
+        let mut cbuf = [0u8; crate::constants::PROBE_IO_BUF_LEN];
+        if let Some(ref mut cipher) = sess.cipher {
+            if let Some(wn) = cipher.wrap_reverse_ctrl_into(payload, &mut cbuf) {
+                self.audit.record(1, &cbuf[..wn]);
+                if self
+                    .listen_sock
+                    .send_to(&cbuf[..wn], sess.peer_addr)
+                    .is_ok()
+                {
+                    sess.tx_pkts += 1;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn active_ready_tokens(&self) -> Vec<Token> {
+        let mut out: Vec<Token> = self
+            .sessions_by_token
+            .iter()
+            .filter(|(_, s)| s.state == ServerState::Ready)
+            .map(|(&tok, _)| tok)
+            .collect();
+        out.extend(self.plain_sessions.keys().copied());
+        out
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn active_session_count(&self) -> usize {
+        self.sessions_by_token
+            .values()
+            .filter(|s| s.state == ServerState::Ready)
+            .count()
+            + self.plain_sessions.len()
     }
 
     pub(crate) fn send_reverse_flow_close(&mut self, tok: Token, flow_id: u32) {
@@ -1043,6 +1304,13 @@ impl ServerWorker {
                 }
                 ServerState::Closing(_, _) => {}
             }
+        }
+        for ps in self.plain_sessions.values() {
+            snap.tx_bytes_total = snap.tx_bytes_total.saturating_add(ps.tx_bytes);
+            snap.rx_bytes_total = snap.rx_bytes_total.saturating_add(ps.rx_bytes);
+            snap.tx_pkts_total = snap.tx_pkts_total.saturating_add(ps.tx_pkts);
+            snap.rx_pkts_total = snap.rx_pkts_total.saturating_add(ps.rx_pkts);
+            snap.active_sessions += 1;
         }
         snap
     }

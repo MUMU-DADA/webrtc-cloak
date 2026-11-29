@@ -46,6 +46,7 @@ pub struct ProxyClientHotConfig {
     pub lane_probes: Option<usize>,
     pub lane_rounds: Option<usize>,
     pub rotate_interval_secs: Option<u64>,
+    pub high_bdp: Option<bool>,
 }
 
 /// 解析 `key=value`（兼容 `#` 注释与引号）或单层扁平 JSON 对象到小写键映射表。
@@ -353,6 +354,13 @@ pub fn parse_proxy_client_hot_config(raw: &str) -> Result<ProxyClientHotConfig, 
     if let Some(v) = map.get("rotate_interval").filter(|s| !s.trim().is_empty()) {
         cfg.rotate_interval_secs = Some(parse_u64(v, "rotate_interval")?);
     }
+    if let Some(v) = map
+        .get("proxy_high_bdp")
+        .or_else(|| map.get("high_bdp"))
+        .filter(|s| !s.trim().is_empty())
+    {
+        cfg.high_bdp = Some(parse_bool(v, "proxy_high_bdp")?);
+    }
     Ok(cfg)
 }
 
@@ -427,6 +435,7 @@ mod tests {
             PROXY_DOWN=450Mbps
             DTLS_MIN_VERSION=1.3
             lane_hunt=true
+            proxy_high_bdp=true
         "#;
         let c = parse_proxy_client_hot_config(kv).expect("parse proxy kv");
         assert_eq!(c.server_host.as_deref(), Some("2001:db8::15b"));
@@ -436,6 +445,7 @@ mod tests {
         assert_eq!(c.down_bps, Some(450_000_000));
         assert_eq!(c.dtls_min_version, Some(DtlsMinVersion::V13Only));
         assert_eq!(c.lane_hunt, Some(true));
+        assert_eq!(c.high_bdp, Some(true));
 
         let addr = resolve_host_port("[2001:db8::15b]", 19643).expect("resolve v6");
         assert_eq!(addr.port(), 19643);

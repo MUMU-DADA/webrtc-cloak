@@ -1191,13 +1191,23 @@ fn handshake_create_client_hello(
         0x0A0A, 0x1A1A, 0x2A2A, 0x3A3A, 0x4A4A, 0x5A5A, 0x6A6A, 0x7A7A,
         0x8A8A, 0x9A9A, 0xAAAA, 0xBABA, 0xCACA, 0xDADA, 0xEAEA, 0xFAFA,
     ];
-    const CHROME_COMPAT_SUITES: [u16; 8] = [
+    const CHROME_COMPAT_SUITES_AES: [u16; 8] = [
         0xC02B, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
         0xC02F, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
         0xC02C, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
         0xC030, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
         0xCCA9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
         0xCCA8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+        0xC013, // TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+        0xC014, // TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
+    ];
+    const CHROME_COMPAT_SUITES_CHACHA: [u16; 8] = [
+        0xCCA9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+        0xCCA8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+        0xC02B, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        0xC02F, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        0xC02C, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        0xC030, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
         0xC013, // TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
         0xC014, // TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
     ];
@@ -1226,13 +1236,22 @@ fn handshake_create_client_hello(
     let grease_ext1 = GREASE_VALUES[g1_idx];
     let grease_ext2 = GREASE_VALUES[g2_idx];
 
-    // Cipher suites: RFC 8701 GREASE + DTLS 1.3 suites + Chrome compat suites
+    // Cipher suites: RFC 8701 GREASE + DTLS 1.3 suites + BoringSSL hardware-consistent compat suites
     let mut cipher_suites: ArrayVec<Dtls13CipherSuite, 16> = ArrayVec::new();
     let _ = cipher_suites.try_push(Dtls13CipherSuite::from_u16(grease_cs));
-    for cs in engine.config().dtls13_cipher_suites() {
+    let mut chacha_first = false;
+    for (idx, cs) in engine.config().dtls13_cipher_suites().enumerate() {
+        if idx == 0 && cs.suite().as_u16() == 0x1303 {
+            chacha_first = true;
+        }
         let _ = cipher_suites.try_push(cs.suite());
     }
-    for &compat in &CHROME_COMPAT_SUITES {
+    let compat_list = if chacha_first {
+        &CHROME_COMPAT_SUITES_CHACHA
+    } else {
+        &CHROME_COMPAT_SUITES_AES
+    };
+    for &compat in compat_list {
         let _ = cipher_suites.try_push(Dtls13CipherSuite::from_u16(compat));
     }
 
@@ -1338,13 +1357,31 @@ fn handshake_create_client_hello(
         extension_data_range: ri_start..ext_buf.len(),
     });
 
-    // 9. session_ticket (empty)
+    // 9. session_ticket (empty) + 10. psk_key_exchange_modes ([0x01, 0x01] = psk_dhe_ke):
+    // BoringSSL gates 0x0023 and 0x002d together on !(SSL_OP_NO_TICKET); emitting both matches real Chrome JA4D!
     extensions.push(Extension {
         extension_type: ExtensionType::SessionTicket,
         extension_data_range: ext_buf.len()..ext_buf.len(),
     });
+    let psk_kem_start = ext_buf.len();
+    ext_buf.push(0x01); // list len = 1
+    ext_buf.push(0x01); // psk_dhe_ke
+    extensions.push(Extension {
+        extension_type: ExtensionType::PskKeyExchangeModes,
+        extension_data_range: psk_kem_start..ext_buf.len(),
+    });
 
-    // 10. GREASE extension #2 (1 zero byte per RFC 8701)
+    // Optional cookie extension (echo from HRR if ever requested by a server — placed inside GREASE #2!)
+    if let Some(cookie_range) = cookie_range {
+        let cookie_start = ext_buf.len();
+        ext_buf.extend_from_slice(&extension_data[cookie_range]);
+        extensions.push(Extension {
+            extension_type: ExtensionType::Cookie,
+            extension_data_range: cookie_start..ext_buf.len(),
+        });
+    }
+
+    // Final: GREASE extension #2 (1 zero byte per RFC 8701, always pinned at the end)
     let g2_start = ext_buf.len();
     ext_buf.push(0x00);
     extensions.push(Extension {
@@ -1363,16 +1400,6 @@ fn handshake_create_client_hello(
             let j = 1 + (b % i);
             extensions.swap(i, j);
         }
-    }
-
-    // 11. cookie extension (echo from HRR if ever requested by a server)
-    if let Some(cookie_range) = cookie_range {
-        let cookie_start = ext_buf.len();
-        ext_buf.extend_from_slice(&extension_data[cookie_range]);
-        extensions.push(Extension {
-            extension_type: ExtensionType::Cookie,
-            extension_data_range: cookie_start..ext_buf.len(),
-        });
     }
 
     let mut client_hello = ClientHello::new(

@@ -729,10 +729,20 @@ impl BypassWorker {
             return;
         }
 
+        let mut transient_errs = 0u8;
         loop {
             let (n, client_addr) = match listen_sock.recv_from(&mut self.rbuf) {
-                Ok(v) => v,
+                Ok(v) => {
+                    transient_errs = 0;
+                    v
+                }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(ref e)
+                    if crate::constants::is_transient_socket_err(e) && transient_errs < 64 =>
+                {
+                    transient_errs += 1;
+                    continue;
+                }
                 Err(_) => break,
             };
             if n == 0 {
@@ -865,10 +875,20 @@ impl BypassWorker {
             return;
         }
 
+        let mut transient_errs = 0u8;
         while let Some(sess) = self.sessions_by_tok.get(&tok) {
             let (n, client_addr) = match sess.upstream.recv(&mut self.rbuf) {
-                Ok(n) => (n, sess.client_addr),
+                Ok(n) => {
+                    transient_errs = 0;
+                    (n, sess.client_addr)
+                }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(ref e)
+                    if crate::constants::is_transient_socket_err(e) && transient_errs < 64 =>
+                {
+                    transient_errs += 1;
+                    continue;
+                }
                 Err(_) => break,
             };
             if n == 0 {
@@ -902,10 +922,20 @@ impl BypassWorker {
         now: Instant,
         mut downlink: Option<&mut crate::server::ServerWorker>,
     ) {
+        let mut transient_errs = 0u8;
         while let Some(d) = self.old_drains.get(&tok) {
             let (n, client_addr) = match d.sock.recv(&mut self.rbuf) {
-                Ok(n) => (n, d.client_addr),
+                Ok(n) => {
+                    transient_errs = 0;
+                    (n, d.client_addr)
+                }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(ref e)
+                    if crate::constants::is_transient_socket_err(e) && transient_errs < 64 =>
+                {
+                    transient_errs += 1;
+                    continue;
+                }
                 Err(_) => break,
             };
             if n == 0 || is_stun_wire_packet(&self.rbuf[..n]) {
@@ -1065,10 +1095,20 @@ impl BypassWorker {
         let Some(ref mut pw) = self.prewarm else {
             return;
         };
+        let mut transient_errs = 0u8;
         loop {
             let n = match pw.sock.recv(&mut self.rbuf) {
-                Ok(n) => n,
+                Ok(n) => {
+                    transient_errs = 0;
+                    n
+                }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(ref e)
+                    if crate::constants::is_transient_socket_err(e) && transient_errs < 64 =>
+                {
+                    transient_errs += 1;
+                    continue;
+                }
                 Err(_) => break,
             };
             if !is_stun_wire_packet(&self.rbuf[..n]) {
@@ -1099,9 +1139,11 @@ impl BypassWorker {
         let mut matched: Option<(f64, Option<SocketAddr>)> = None;
         if let Some(ref mut hunt) = self.hunt {
             if let Some(c) = hunt.candidates.get_mut(idx) {
+                let mut transient_errs = 0u8;
                 loop {
                     match c.sock.recv(&mut self.rbuf) {
                         Ok(n) => {
+                            transient_errs = 0;
                             if !is_stun_wire_packet(&self.rbuf[..n]) {
                                 continue;
                             }
@@ -1121,6 +1163,13 @@ impl BypassWorker {
                             }
                         }
                         Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(ref e)
+                            if crate::constants::is_transient_socket_err(e)
+                                && transient_errs < 64 =>
+                        {
+                            transient_errs += 1;
+                            continue;
+                        }
                         Err(_) => break,
                     }
                 }

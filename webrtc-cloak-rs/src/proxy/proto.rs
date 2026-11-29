@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 /// Control Stream 握手魔数（"WC" + v1）。
 pub const CTRL_HELLO_MAGIC: [u8; 3] = [0x57, 0x43, 0x01];
-/// Control Stream 握手固定长度（3B 魔数 + 8B up_bps + 8B down_bps = 19B）。
+/// Control Stream 动态双向 Brutal 配额更新魔数（"WC" + v2，用于共享 Trunk 下行/上行无丢包协同限速）。
+pub const CTRL_RATE_UPDATE_MAGIC: [u8; 3] = [0x57, 0x43, 0x02];
+/// Control Stream 握手/调速帧固定长度（3B 魔数 + 8B up_bps + 8B down_bps = 19B）。
 pub const CTRL_HELLO_LEN: usize = 19;
 
 /// TCP 代理双向流请求命令码。
@@ -153,6 +155,23 @@ impl CtrlHello {
 
     pub fn decode(buf: &[u8]) -> Option<Self> {
         if buf.len() < CTRL_HELLO_LEN || buf[0..3] != CTRL_HELLO_MAGIC {
+            return None;
+        }
+        let up_bps = u64::from_be_bytes(buf[3..11].try_into().ok()?);
+        let down_bps = u64::from_be_bytes(buf[11..19].try_into().ok()?);
+        Some(Self { up_bps, down_bps })
+    }
+
+    pub fn encode_rate_update(&self) -> [u8; CTRL_HELLO_LEN] {
+        let mut out = [0u8; CTRL_HELLO_LEN];
+        out[0..3].copy_from_slice(&CTRL_RATE_UPDATE_MAGIC);
+        out[3..11].copy_from_slice(&self.up_bps.to_be_bytes());
+        out[11..19].copy_from_slice(&self.down_bps.to_be_bytes());
+        out
+    }
+
+    pub fn decode_rate_update(buf: &[u8]) -> Option<Self> {
+        if buf.len() < CTRL_HELLO_LEN || buf[0..3] != CTRL_RATE_UPDATE_MAGIC {
             return None;
         }
         let up_bps = u64::from_be_bytes(buf[3..11].try_into().ok()?);
@@ -444,12 +463,31 @@ impl IpNet {
 
     #[inline]
     pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = canonicalize_ip(ip);
         match (*self, ip) {
             (Self::V4(net, mask), IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
             (Self::V6(net, mask), IpAddr::V6(v6)) => (u128::from(v6) & mask) == net,
             _ => false,
         }
     }
+}
+
+/// 将 IPv4-mapped IPv6（`::ffff:a.b.c.d`）归一化为原生 `IpAddr::V4`，防止绕过 IPv4 ACL / `outbound_ipv4_only`。
+#[inline]
+pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// 将 `SocketAddr` 中的 `::ffff:a.b.c.d` 归一化为 `SocketAddr::V4`。
+#[inline]
+pub fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(canonicalize_ip(addr.ip()), addr.port())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

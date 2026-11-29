@@ -5,15 +5,16 @@ use super::handlers::{
     handle_ready_srtp_frame, process_ready_srtp, send_encrypted_path_challenge,
 };
 use super::registry::{TxidCheck, WorkerCmd};
-use super::worker::ServerWorker;
+use super::worker::{PlainMplsSession, ServerWorker};
 use super::{
-    alloc_token, cleanup_session_routes, log, record_server_media_bytes, BackendPipe, ServerHook,
-    ServerSession, ServerState, MIGRATION_CHALLENGE_TTL, SERVER_SRTCP_INIT_MAX_MS,
+    alloc_token_unused, cleanup_session_routes, log, record_server_media_bytes, BackendPipe,
+    ServerHook, ServerSession, ServerState, MIGRATION_CHALLENGE_TTL, SERVER_SRTCP_INIT_MAX_MS,
     SERVER_SRTCP_INIT_MIN_MS,
 };
 use crate::constants::{
-    outer_udp_hdr_len, CLOSING_DRAIN_MS, DTLS_READY_ALERT_ONLY_GRACE_SECS, MAX_DTLS_RESETS,
-    MAX_INNER_UDP_LEN, SRTP_DATA_MIN_WIRE_LEN, STUN_BINDING_REQUEST, TRICKLE_WINDOW_15S_SECS,
+    is_transient_socket_err, outer_udp_hdr_len, CLOSING_DRAIN_MS, DTLS_READY_ALERT_ONLY_GRACE_SECS,
+    MAX_DTLS_RESETS, MAX_INNER_UDP_LEN, SRTP_DATA_MIN_WIRE_LEN, STUN_BINDING_REQUEST,
+    TRICKLE_WINDOW_15S_SECS,
 };
 use crate::protocol::{
     build_stun_success_response_with_key, combine_session_key, demux_rfc7983,
@@ -22,6 +23,11 @@ use crate::protocol::{
     PacketKind, RollingByteWindow, SrtpCloakCipher, SrtpFrame,
 };
 use crate::relay::{PassthroughTable, RelayEgress};
+use crate::trunk::plain::{
+    decode_plain_mpls_frame, encode_plain_mpls_into, is_plain_mpls_magic,
+    verify_plain_mpls_auth_ctrl, PlainMplsCtrlReplayWindow, PlainMplsFrame, PLAIN_MPLS_HDR_LEN,
+    PLAIN_MPLS_KIND_PONG, PLAIN_MPLS_PEER_TIMEOUT, PLAIN_MPLS_TOKEN_LEN,
+};
 use crate::udp_batch::UdpSendBatch;
 use mio::Token;
 use std::collections::{HashMap, VecDeque};
@@ -267,10 +273,18 @@ impl ServerWorker {
             self.handle_listen_readable_batched_with(now, hook, pt, pt_policy);
             return;
         }
+        let mut transient_errs = 0u8;
         loop {
             let (n, peer_addr) = match self.listen_sock.recv_from(&mut self.rbuf) {
-                Ok(v) => v,
+                Ok(v) => {
+                    transient_errs = 0;
+                    v
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if is_transient_socket_err(&e) && transient_errs < 64 => {
+                    transient_errs += 1;
+                    continue;
+                }
                 Err(_) => break,
             };
             if n == 0 {
@@ -837,6 +851,183 @@ impl ServerWorker {
         self.tx_batch = Some(tx_batch);
     }
 
+    fn gc_expired_plain_sessions(&mut self, now: Instant) {
+        if self.plain_sessions.is_empty() {
+            return;
+        }
+        let dead: Vec<Token> = self
+            .plain_sessions
+            .iter()
+            .filter(|(_, ps)| now.saturating_duration_since(ps.last_rx) > PLAIN_MPLS_PEER_TIMEOUT)
+            .map(|(&t, _)| t)
+            .collect();
+        for tok in dead {
+            if let Some(ps) = self.plain_sessions.remove(&tok) {
+                self.closed_tx_bytes = self.closed_tx_bytes.saturating_add(ps.tx_bytes);
+                self.closed_rx_bytes = self.closed_rx_bytes.saturating_add(ps.rx_bytes);
+                self.closed_tx_pkts = self.closed_tx_pkts.saturating_add(ps.tx_pkts);
+                self.closed_rx_pkts = self.closed_rx_pkts.saturating_add(ps.rx_pkts);
+                if self.plain_tok_by_peer.get(&ps.peer_addr) == Some(&tok) {
+                    self.plain_tok_by_peer.remove(&ps.peer_addr);
+                }
+            }
+        }
+    }
+
+    fn handle_plain_mpls_packet(
+        &mut self,
+        n: usize,
+        peer_addr: SocketAddr,
+        expected_token: [u8; PLAIN_MPLS_TOKEN_LEN],
+        now: Instant,
+        hook: &mut Option<ServerHook<'_>>,
+    ) {
+        if decode_plain_mpls_frame(&self.rbuf[..n], &expected_token).is_none() {
+            self.unauth_drops += 1;
+            return;
+        }
+        let existing_tok = self.plain_tok_by_peer.get(&peer_addr).copied();
+        if existing_tok.is_none()
+            && self.sessions_by_token.len() + self.plain_sessions.len() >= self.cfg.max_sessions
+        {
+            self.gc_expired_plain_sessions(now);
+            if self.sessions_by_token.len() + self.plain_sessions.len() >= self.cfg.max_sessions {
+                return;
+            }
+        }
+        let Some(frame) = decode_plain_mpls_frame(&self.rbuf[..n], &expected_token) else {
+            self.unauth_drops += 1;
+            return;
+        };
+        if matches!(frame, PlainMplsFrame::Ctrl { .. }) {
+            // 严禁接受无 HMAC/防重放签名的裸控制帧
+            self.unauth_drops += 1;
+            return;
+        }
+
+        let mut verified_ctrl_payload: Option<Vec<u8>> = None;
+        if let PlainMplsFrame::CtrlAuth { auth_body } = frame {
+            let Some(ctrl_key) = self.plain_mpls_ctrl_key else {
+                self.unauth_drops += 1;
+                return;
+            };
+            if let Some(tok) = existing_tok {
+                let ok = self.plain_sessions.get_mut(&tok).and_then(|ps| {
+                    verify_plain_mpls_auth_ctrl(
+                        &expected_token,
+                        &ctrl_key,
+                        auth_body,
+                        &mut ps.ctrl_replay,
+                    )
+                    .map(|p| p.to_vec())
+                });
+                let Some(p) = ok else {
+                    self.unauth_drops += 1;
+                    return;
+                };
+                verified_ctrl_payload = Some(p);
+            } else {
+                let mut init_replay = PlainMplsCtrlReplayWindow::new();
+                let Some(p) = verify_plain_mpls_auth_ctrl(
+                    &expected_token,
+                    &ctrl_key,
+                    auth_body,
+                    &mut init_replay,
+                ) else {
+                    self.unauth_drops += 1;
+                    return;
+                };
+                let ctrl_vec = p.to_vec();
+                let t = alloc_token_unused(
+                    &mut self.next_token_id,
+                    &self.sessions_by_token,
+                    &self.plain_sessions,
+                );
+                self.plain_tok_by_peer.insert(peer_addr, t);
+                self.plain_sessions.insert(
+                    t,
+                    PlainMplsSession {
+                        peer_addr,
+                        last_rx: now,
+                        ctrl_replay: init_replay,
+                        rx_pkts: 1,
+                        rx_bytes: 0,
+                        tx_pkts: 0,
+                        tx_bytes: 0,
+                    },
+                );
+                if let Some(ServerHook::Trunk(sink)) = hook.as_mut() {
+                    sink.on_trunk_ctrl(t, &ctrl_vec, now);
+                }
+                return;
+            }
+        }
+
+        let tok = if let Some(t) = existing_tok {
+            if let Some(ps) = self.plain_sessions.get_mut(&t) {
+                ps.last_rx = now;
+            }
+            t
+        } else {
+            let t = alloc_token_unused(
+                &mut self.next_token_id,
+                &self.sessions_by_token,
+                &self.plain_sessions,
+            );
+            self.plain_tok_by_peer.insert(peer_addr, t);
+            self.plain_sessions.insert(
+                t,
+                PlainMplsSession {
+                    peer_addr,
+                    last_rx: now,
+                    ctrl_replay: PlainMplsCtrlReplayWindow::new(),
+                    rx_pkts: 0,
+                    rx_bytes: 0,
+                    tx_pkts: 0,
+                    tx_bytes: 0,
+                },
+            );
+            t
+        };
+
+        if let Some(ctrl_vec) = verified_ctrl_payload {
+            if let Some(ps) = self.plain_sessions.get_mut(&tok) {
+                ps.rx_pkts += 1;
+            }
+            if let Some(ServerHook::Trunk(sink)) = hook.as_mut() {
+                sink.on_trunk_ctrl(tok, &ctrl_vec, now);
+            }
+            return;
+        }
+
+        match frame {
+            PlainMplsFrame::Data { label, payload } => {
+                if let Some(ps) = self.plain_sessions.get_mut(&tok) {
+                    ps.rx_pkts += 1;
+                    ps.rx_bytes += payload.len() as u64;
+                }
+                if let Some(ServerHook::Trunk(sink)) = hook.as_mut() {
+                    let _ = sink.on_trunk_data(tok, label, payload, now);
+                }
+            }
+            PlainMplsFrame::Ping { seq } => {
+                let mut pong = [0u8; PLAIN_MPLS_HDR_LEN];
+                if let Some(wn) = encode_plain_mpls_into(
+                    &expected_token,
+                    PLAIN_MPLS_KIND_PONG,
+                    seq,
+                    &[],
+                    &mut pong,
+                ) {
+                    let _ = self.listen_sock.send_to(&pong[..wn], peer_addr);
+                }
+            }
+            PlainMplsFrame::Pong { .. }
+            | PlainMplsFrame::Ctrl { .. }
+            | PlainMplsFrame::CtrlAuth { .. } => {}
+        }
+    }
+
     fn dispatch_listen_packet_with(
         &mut self,
         n: usize,
@@ -844,6 +1035,14 @@ impl ServerWorker {
         now: Instant,
         hook: &mut Option<ServerHook<'_>>,
     ) {
+        // 海外同端口 Plain MPLS 零加密快路径（仅海外节点显式启用；魔数 0x57 0x4D 落在 RFC 7983 64..=127 空白区）
+        if let Some(expected_token) = self.plain_mpls_token {
+            if is_plain_mpls_magic(&self.rbuf[..n]) {
+                self.handle_plain_mpls_packet(n, peer_addr, expected_token, now, hook);
+                return;
+            }
+        }
+
         let pkt = &self.rbuf[..n];
         self.audit.record(0, pkt);
 
@@ -1231,7 +1430,9 @@ impl ServerWorker {
                     }
                 }
 
-                if self.sessions_by_token.len() >= self.cfg.max_sessions {
+                if self.sessions_by_token.len() + self.plain_sessions.len() >= self.cfg.max_sessions
+                {
+                    self.gc_expired_plain_sessions(now);
                     let expired: Vec<Token> = self
                         .sessions_by_token
                         .iter()
@@ -1268,7 +1469,9 @@ impl ServerWorker {
                             );
                         }
                     }
-                    if self.sessions_by_token.len() >= self.cfg.max_sessions {
+                    if self.sessions_by_token.len() + self.plain_sessions.len()
+                        >= self.cfg.max_sessions
+                    {
                         log(
                             self.worker_id,
                             &format!(
@@ -1282,7 +1485,11 @@ impl ServerWorker {
 
                 let (stun_key, s_c2s, s_s2c) =
                     derive_stun_material(&self.stun_auth_psk, &parsed.txid, &uname);
-                let tok = alloc_token(&mut self.next_token_id);
+                let tok = alloc_token_unused(
+                    &mut self.next_token_id,
+                    &self.sessions_by_token,
+                    &self.plain_sessions,
+                );
                 let tie_breaker = parsed.tie_breaker.unwrap_or([0u8; 8]);
 
                 let (state, dtls_opt, cipher_opt, chosen_opt, ready_at, skey_opt, mkey_opt) =
@@ -1310,6 +1517,7 @@ impl ServerWorker {
                         let final_key = combine_session_key(&stun_key, None);
                         let mk = derive_ice_migration_key(&final_key);
                         let mut c = SrtpCloakCipher::new(&final_key, s_s2c, s_c2s, false, chosen);
+                        c.set_dual_ssrc(true);
                         c.set_wan_mtu_for(
                             self.cfg.wan_mtu,
                             outer_udp_hdr_len(self.cfg.listen_addr),
@@ -1673,11 +1881,19 @@ impl ServerWorker {
             return;
         }
         if let Some(sess) = self.sessions_by_token.get_mut(&tok) {
+            let mut transient_errs = 0u8;
             loop {
                 let n = match sess.backend {
                     BackendPipe::Owned(ref sock) => match sock.recv(&mut self.rbuf) {
-                        Ok(n) => n,
+                        Ok(n) => {
+                            transient_errs = 0;
+                            n
+                        }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) if is_transient_socket_err(&e) && transient_errs < 64 => {
+                            transient_errs += 1;
+                            continue;
+                        }
                         Err(_) => break,
                     },
                     _ => break,

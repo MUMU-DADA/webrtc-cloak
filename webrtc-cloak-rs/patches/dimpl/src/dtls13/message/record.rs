@@ -205,10 +205,15 @@ impl Dtls13Record {
 
     /// Serialize this record to the output buffer.
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
+        self.serialize_with_len_flag(buf, output, true);
+    }
+
+    /// Serialize this record with caller-controlled RFC 9147 `L` (explicit length) flag.
+    pub fn serialize_with_len_flag(&self, buf: &[u8], output: &mut Buf, has_length: bool) {
         if self.sequence.epoch == 0 {
             self.serialize_plaintext(buf, output);
         } else {
-            self.serialize_ciphertext(buf, output);
+            self.serialize_ciphertext(buf, output, has_length);
         }
     }
 
@@ -221,15 +226,17 @@ impl Dtls13Record {
         output.extend_from_slice(self.fragment(buf));
     }
 
-    fn serialize_ciphertext(&self, buf: &[u8], output: &mut Buf) {
-        // Always use S=1 (2-byte sequence) and L=1 (length present)
+    fn serialize_ciphertext(&self, buf: &[u8], output: &mut Buf, has_length: bool) {
+        let len_bit: u8 = if has_length { 0b0000_0100 } else { 0 };
         let flags: u8 = 0b0010_0000
             | 0b0000_1000 // S=1
-            | 0b0000_0100 // L=1
+            | len_bit
             | (self.sequence.epoch as u8 & 0x03);
         output.push(flags);
         output.extend_from_slice(&(self.sequence.sequence_number as u16).to_be_bytes());
-        output.extend_from_slice(&self.length.to_be_bytes());
+        if has_length {
+            output.extend_from_slice(&self.length.to_be_bytes());
+        }
         output.extend_from_slice(self.fragment(buf));
     }
 }

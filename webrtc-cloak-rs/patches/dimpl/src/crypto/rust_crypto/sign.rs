@@ -62,7 +62,35 @@ impl SigningKeyTrait for EcdsaSigningKey {
                 }
                 .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Sign))?;
                 out.clear();
-                out.extend_from_slice(signature.to_der().as_bytes());
+                let (r_sc, s_sc) = signature.split_scalars();
+                let r_bytes = r_sc.to_bytes();
+                // 50/50 High-S / Low-S DER randomization matching real BoringSSL ECDSA signatures
+                let use_high_s = ((r_bytes[31] ^ data.last().copied().unwrap_or(0)) & 1) == 1;
+                let s_bytes = if use_high_s {
+                    (-*s_sc).to_bytes()
+                } else {
+                    s_sc.to_bytes()
+                };
+                fn push_der_int_32(dst: &mut Vec<u8>, raw: &[u8]) {
+                    let mut start = 0usize;
+                    while start + 1 < raw.len() && raw[start] == 0 {
+                        start += 1;
+                    }
+                    let trimmed = &raw[start..];
+                    let need_pad = (trimmed[0] & 0x80) != 0;
+                    dst.push(0x02);
+                    dst.push((trimmed.len() + usize::from(need_pad)) as u8);
+                    if need_pad {
+                        dst.push(0x00);
+                    }
+                    dst.extend_from_slice(trimmed);
+                }
+                let mut inner = Vec::with_capacity(72);
+                push_der_int_32(&mut inner, &r_bytes);
+                push_der_int_32(&mut inner, &s_bytes);
+                out.push(0x30);
+                out.push(inner.len() as u8);
+                out.extend_from_slice(&inner);
                 Ok(())
             }
             EcdsaSigningKey::P384(key) => {
@@ -84,7 +112,35 @@ impl SigningKeyTrait for EcdsaSigningKey {
                 }
                 .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Sign))?;
                 out.clear();
-                out.extend_from_slice(signature.to_der().as_bytes());
+                let (r_sc, s_sc) = signature.split_scalars();
+                let r_bytes = r_sc.to_bytes();
+                // 50/50 High-S / Low-S DER randomization matching real BoringSSL ECDSA signatures
+                let use_high_s = ((r_bytes[31] ^ data.last().copied().unwrap_or(0)) & 1) == 1;
+                let s_bytes = if use_high_s {
+                    (-*s_sc).to_bytes()
+                } else {
+                    s_sc.to_bytes()
+                };
+                fn push_der_int_32(dst: &mut Vec<u8>, raw: &[u8]) {
+                    let mut start = 0usize;
+                    while start + 1 < raw.len() && raw[start] == 0 {
+                        start += 1;
+                    }
+                    let trimmed = &raw[start..];
+                    let need_pad = (trimmed[0] & 0x80) != 0;
+                    dst.push(0x02);
+                    dst.push((trimmed.len() + usize::from(need_pad)) as u8);
+                    if need_pad {
+                        dst.push(0x00);
+                    }
+                    dst.extend_from_slice(trimmed);
+                }
+                let mut inner = Vec::with_capacity(72);
+                push_der_int_32(&mut inner, &r_bytes);
+                push_der_int_32(&mut inner, &s_bytes);
+                out.push(0x30);
+                out.push(inner.len() as u8);
+                out.extend_from_slice(&inner);
                 Ok(())
             }
         }

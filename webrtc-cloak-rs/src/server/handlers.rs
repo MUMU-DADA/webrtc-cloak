@@ -77,7 +77,7 @@ pub(super) fn arm_or_reuse_migration_challenge(
     Some((nonce, epoch))
 }
 
-/// P0-4 + P1-4: Unpadded 57B SRTP 0xFFFD challenge (`64B STUN + 57B SRTP = 121B <= 1.32x`)
+/// P0-4 + P1-4: Unpadded 61B/65B SRTP 0xFFFD challenge (`64B STUN + 61B SRTP = 125B <= 1.36x`)
 /// + increments `sess.tx_pkts` for strict RTCP causality!
 pub(super) fn send_encrypted_path_challenge(
     sess: &mut ServerSession,
@@ -697,9 +697,19 @@ pub(super) fn handle_ready_srtp_frame(
                                 send_encrypted_handover_ack(new_s, false, listen_sock, audit);
                             }
                             LocalHandoverAction::IdempotentOk => {
+                                if old_tok != tok {
+                                    if let Some(ServerHook::Trunk(sink)) = hook.as_mut() {
+                                        sink.on_trunk_handover(old_tok, tok);
+                                    }
+                                }
                                 send_encrypted_handover_ack(new_s, true, listen_sock, audit);
                             }
                             LocalHandoverAction::Transfer(sock_opt) => {
+                                if old_tok != tok {
+                                    if let Some(ServerHook::Trunk(sink)) = hook.as_mut() {
+                                        sink.on_trunk_handover(old_tok, tok);
+                                    }
+                                }
                                 if let Some((mut sock, lport)) = sock_opt {
                                     deregister_backend(poll, tok, &mut new_s.backend, relay);
                                     if poll
@@ -796,10 +806,14 @@ pub(super) fn handle_ready_srtp_frame(
             }
         }
         SrtpFrame::ReverseData { flow_id, len } => {
-            let delivered = if let Some(ServerHook::ReverseEntry(hub)) = hook.as_mut() {
-                hub.deliver_to_peer_single(flow_id, &wbuf[..len], now)
-            } else {
-                false
+            let delivered = match hook.as_mut() {
+                Some(ServerHook::ReverseEntry(hub)) => {
+                    hub.deliver_to_peer_single(flow_id, &wbuf[..len], now)
+                }
+                Some(ServerHook::Trunk(sink)) => {
+                    sink.on_trunk_data(tok, flow_id, &wbuf[..len], now)
+                }
+                _ => false,
             };
             if let Some(sess) = sessions_by_token.get_mut(&tok) {
                 sess.last_data_active = now;
@@ -812,6 +826,15 @@ pub(super) fn handle_ready_srtp_frame(
             }
         }
         SrtpFrame::ReverseCtrl(pn) => {
+            if let Some(ServerHook::Trunk(sink)) = hook.as_mut() {
+                if let Some(sess) = sessions_by_token.get_mut(&tok) {
+                    sess.rx_pkts += 1;
+                    sess.last_peer_rx = now;
+                    sess.last_data_active = now;
+                }
+                sink.on_trunk_ctrl(tok, &wbuf[..pn], now);
+                return;
+            }
             let Some(ServerHook::ReverseEntry(hub)) = hook.as_mut() else {
                 return;
             };

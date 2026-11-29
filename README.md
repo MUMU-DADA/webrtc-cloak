@@ -2,21 +2,21 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Pure%20Rust%20%7C%20Zero%20C%20Deps-orange.svg)](#从源码构建与目录结构)
-[![Protocol Spec](https://img.shields.io/badge/Protocol%20Spec-V4.0%20%7C%20v0.8.0-6366f1.svg)](./SPEC.md)
+[![Protocol Spec](https://img.shields.io/badge/Protocol%20Spec-V4.0%20%7C%20v0.9.0-6366f1.svg)](./SPEC.md)
 [![Interactive Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-0ea5e9.svg)](https://mumu-dada.github.io/webrtc-cloak/)
 [![Release](https://img.shields.io/github/v/release/MUMU-DADA/webrtc-cloak?color=10b981)](https://github.com/MUMU-DADA/webrtc-cloak/releases)
 
-> 快捷导航：[协议架构与六大模式](#协议架构与核心特性) · [全架构 SIMD 加速](#全架构指令集simd加速矩阵) · [实测数据与图表](#实测数据与效果对比) · [快速上手](#快速上手) · [自测诊断](#内置自测套件与基准诊断) · [源码构建](#从源码构建与目录结构) · [协议规范 (`SPEC.md`)](./SPEC.md)
+> 快捷导航：[协议架构与七大模式](#协议架构与核心特性) · [全架构 SIMD 加速](#全架构指令集simd加速矩阵) · [实测数据与图表](#实测数据与效果对比) · [快速上手](#快速上手) · [自测诊断](#内置自测套件与基准诊断) · [源码构建](#从源码构建与目录结构) · [协议规范 (`SPEC.md`)](./SPEC.md)
 
-一个**纯 Rust、零 C 依赖**的 WebRTC 单端口协议复用、透明 UDP 封装与可选零回环内嵌代理实验原型。基于标准 RFC 规范（RFC 5389 / 8445 / 7675 / 9147 / 6347 / 5764 / 7983 / 3711 / 7714 / 8285 / 3550 / 7587 / 9221），完整实现 `ICE STUN + Chrome/BoringSSL 对齐真双向加密证书 DTLS 1.3/1.2 + 动态 RFC 8285 双 SSRC SRTP/SRTCP` 传输层框架，覆盖**正向封装 (`client`/`server`)、可选零回环内嵌类 Hysteria 2 代理 (`proxy` 正向 / `--reverse` 反向 / `SIGHUP` MBB 零断网热切换)、单进程零回环原生中继 (`relay` 零解密透传 `passthrough` / `bypass` / `cloak` / `reverse` + `AB` 双模热切换)、零入站端口原生反向隧道 (`reverse`) 与带外优车道旁路直通 (`bypass`)** 全套模式，用于研究现代深度包检测（DPI）、UDP 状态化防火墙/CGNAT 黑洞自愈、ECMP 多路径优选、前向安全混合密钥派生以及高性能无锁 `mio` 事件循环架构。
+一个**纯 Rust、零 C 依赖**的 WebRTC 单端口协议复用、透明 UDP 封装、内嵌代理与多通道单干线节点编排实验原型。基于标准 RFC 规范（RFC 5389 / 8445 / 7675 / 9147 / 6347 / 5764 / 7983 / 3711 / 7714 / 8285 / 3550 / 7587 / 9221），完整实现 `ICE STUN + Chromium/BoringSSL 对齐真双向加密证书 DTLS 1.3/1.2 + libwebrtc 对齐动态 RFC 8285 双 SSRC SRTP/SRTCP` 传输层框架，覆盖**声明式多通道节点守护与单干线 MPLS 复用 (`node` + `ctl`，含端到端 `A2-Lite` PFS 与海外 `PlainMPLS`)、正向封装 (`client`/`server`)、可选零回环内嵌类 Hysteria 2 代理 (`proxy` 正向 / `--reverse` 反向 / `--proxy-high-bdp` / `SIGHUP` MBB 零断网热切换)、单进程零回环原生中继 (`relay` 着色防探测透传 `passthrough` / `bypass` / `cloak` / `reverse` + `AB` 双模热切换)、零入站端口原生反向隧道 (`reverse`) 与带外优车道旁路直通 (`bypass`)** 全套模式，用于研究现代深度包检测（DPI）、UDP 状态化防火墙/CGNAT 黑洞自愈、ECMP 多路径优选、前向安全混合密钥派生以及高性能无锁 `mio` 事件循环架构。
 
 > [!TIP]
 > - **在线交互式原理演示**：👉 **[https://mumu-dada.github.io/webrtc-cloak/](https://mumu-dada.github.io/webrtc-cloak/)**（对抗与自愈推演、字节级报文解剖、双 SSRC / PPPoE MTU 1488 模拟，亦可离线打开 [`webrtc-cloak-demo.html`](./webrtc-cloak-demo.html)）
-> - **协议规范文档（线格式 / 密钥派生 / 状态机 / 全模式与 SIMD）**：👉 **[`SPEC.md`](./SPEC.md)**（`V4.0 / v0.8.0`）
+> - **协议规范文档（线格式 / 密钥派生 / 状态机 / 全模式与 SIMD）**：👉 **[`SPEC.md`](./SPEC.md)**（`V4.0 / v0.9.0`）
 > - **全平台预编译下载（16 架构）**：👉 **[GitHub Releases](https://github.com/MUMU-DADA/webrtc-cloak/releases/latest)**（Linux 11 架构静态 musl、macOS ARM64/x86_64、Windows x86_64/ARM64/i686 与 `SHA256SUMS.txt`）
 
 > [!IMPORTANT]
-> **`v0.8.0` 升级与兼容说明**：**`v0.8.0` 与 `v0.7.0` / `v0.7.1` 100% 线格式兼容**，可独立滚动升级；新增零解密透传中继（`relay --upstream-mode passthrough`）、`relay` 与 `proxy --client` 原生 `SIGHUP` + `--hot-config` 不断网热切换以及内嵌代理数据面吞吐优化（保持完整 WebRTC 伪装）。相较 `v0.6.x`，`v0.7+` 引入的域隔离 STUN HKDF、每会话 `mi_key_mig` `Ready` 保活、动态 `24B/28B` RFC 8285 RTP 头、RFC 3550 `P=1` 填充与默认 `--dtls-min-version 1.3` 不向前兼容 `v0.6.x`，从 `v0.6.x` 升级需两端同步（DNAT / 端口转发场景两端传入一致的 `--stun-scope <TAG>`）。
+> **`v0.9.0` 升级与兼容说明**：**`v0.9.0` 的基础外层隧道与代理模式（`client`/`server`/`relay`/`reverse`/`proxy`/`selftest`）与 `v0.7.x`、`v0.8.0` 保持 100% 线格式兼容**（定制 `patches/quinn-proto` 在 `1024B` `Initial` 首包超时后自动回退 `1200B`，客户端 STUN `0x0101` 兼容重写前后双密钥校验），支持逐台无损滚动升级；同时新增声明式多通道节点守护进程（`node` + `ctl`）、单跨境干线 MPLS 多路复用（`TrunkIngress`/`TrunkRelay`/`TrunkExit` + 端到端 `A2-Lite` PFS + 跨洋 `PlainMPLS`）、高 BDP 大窗口（`--proxy-high-bdp`）以及对标 Chromium BoringSSL / `libwebrtc` 的全栈伪装硬化。相较 `v0.6.x`，升级至 `v0.7+` 需两端同步（DNAT / 端口转发场景传入一致的 `--stun-scope <TAG>`）。
 
 ---
 
@@ -35,13 +35,14 @@
 
 ### 运行模式全景
 
-`webrtc-cloak` 单一静态二进制内置五类传输/代理模式与内置诊断工具，按实际链路拓扑自由组合：
+`webrtc-cloak` 单一静态二进制内置六类传输/代理/编排模式与内置诊断工具，按实际链路拓扑自由组合：
 
 | 模式 | 子命令 | 适用场景与核心特性 |
 | :--- | :--- | :--- |
+| **多通道节点与单干线 MPLS 编排** | `node -c <NODE.CONF>` + `ctl` | 统一声明式守护进程：客户端持有永久本地门面 `LocalProxyFacade`（跨节点/跨协议切流 `0 RST`、上层代理零重载）；单条外层 WebRTC 干线借 `0xFFFB` MPLS 标签复用任意多条并发电路，内置端到端 **`A2-Lite` ECDHE P-256 真 PFS** 内层 QUIC 加密、双向注水 VIP/DRR 公平调度、`TrunkRelay LocalExit` / 正反向出口动态重并网及非审查海外段零加密 **`PlainMPLS`** |
 | **正向加密隧道** | `client` ↔ `server` | 标准点对点透明 UDP 封装（STUN + DTLS 1.3 + 双 SSRC SRTP/SRTCP），支持 MBB `0xFFFC` 0 丢包轮换、1-RTT `0xFFFD` 黑洞迁移与 `--lane-hunt` 优车道 |
-| **零回环内嵌类 Hy2 代理** | `proxy --client` ↔ `proxy --server` *(支持 `--reverse` 与 `--hot-config`)* | 默认 Cargo feature `embedded-proxy` 开启（可用 `--no-default-features` 裁剪）。与外层共享单线程 `mio::Poll`，内层 Sans-IO `quinn-proto`（No-op 加密、零 `rustls`、零二次 AEAD）+ Brutal 恒速丢包补偿（`CWND_BDP_GAIN=1.00`）+ Linux `timerfd` 纳秒级发包唤醒 + 16 帧严界流水线 + RFC 9221 UDP 分片重组 + SOCKS5 / `--tcp-forward` + 异步 DNS & CIDR ACL + 视频帧尾包整形；支持 `--reverse` 实现 NAT 后零入站端口代理出口及 **`SIGHUP` 进程内 MBB 零断网热切换** |
-| **原生零回环中继** | `relay` (`--upstream-mode passthrough\|bypass\|cloak\|reverse`, 支持 `--hot-config`) | **单进程单线程 `mio::Poll`** 原生中继，支持四种出站形态：`passthrough`（**零解密、零 PSK 纯 L4 IPv6↔IPv4 `recvmmsg`/`sendmmsg` 透传**，完整保留端到端 `--lane-hunt` 与 0ms MBB）、`bypass`（非 DPI 裸 UDP + 带外 STUN 优选）、`cloak`（双段加密双 PSK）与 `reverse`（三跳零入站反向出口）；支持 **`SIGHUP` 不关主端口 + 过渡期 `AB` 双模无损排空热切换** |
+| **零回环内嵌类 Hy2 代理** | `proxy --client` ↔ `proxy --server` *(支持 `--reverse`、`--proxy-high-bdp` 与 `--hot-config`)* | 默认 Cargo feature `embedded-proxy` 开启（可用 `--no-default-features` 裁剪）。与外层共享单线程 `mio::Poll`，内层定制 `patches/quinn-proto`（`1024B` `Initial` + `1128B` 内层 MTU 严格收敛外层 SRTP `≤ 1200B`、8B PN/代数防串包标签）+ Brutal 恒速丢包补偿 + `--proxy-high-bdp`（`6/64/96 MiB` 动态窗口 + `64 KiB` 预读分帧）+ Linux `timerfd` + RFC 9221 UDP + SOCKS5 / `--tcp-forward` + 异步 DNS & CIDR ACL + **`SIGHUP` 进程内 MBB 零断网热切换** |
+| **原生零回环中继** | `relay` (`--upstream-mode passthrough\|bypass\|cloak\|reverse`, 支持 `--hot-config`) | **单进程单线程 `mio::Poll`** 原生中继，支持四种出站形态：`passthrough`（**首包着色 0B 防探测 + `PassthroughTxidFilter` 防重放放大 + `0x0101` `XOR-MAPPED-ADDRESS` 自动重写隐藏中继内层 IP**，零加解密 IPv6↔IPv4 `recvmmsg`/`sendmmsg` 透传）、`bypass`、`cloak` 与 `reverse`；支持 **`SIGHUP` 不关主端口 + 过渡期 `AB` 双模无损排空热切换** |
 | **原生反向隧道** | `reverse --entry` ↔ `reverse --agent` | 类反向 WireGuard：**内网/NAT 侧零公网入站端口**，Agent 主动外拨 Entry 建立 24×7 常驻加密隧道；单隧道内借密文 `0xFFFB` 帧按 `flow_id: u32` 复用任意多条 L4 UDP 业务流，Agent 侧按流固定本地源端口，继承 MBB / 1-RTT / `--lane-hunt` |
 | **旁路优车道直通** | `bypass` / `bypass --responder` | **仅限非 DPI 路由优选**：共享五元组带外极简 `68B` 认证 STUN 抽卡/劣化切路/黑洞逃生 + 数据面 0 封装原始 UDP 透传（兼容内核 `UDP_SEGMENT` / GSO、零二次加密） |
 | **自测与基准工具** | `selftest` / `cpu` / `bench` / `sink` / `loadgen` | 线上零干扰 12 项实网体检、本地离线故障注入沙箱、全密码后端/SIMD 诊断与吞吐压测 |
@@ -87,6 +88,14 @@ flowchart LR
 
 ### 核心工程亮点
 
+- **单跨境干线 MPLS 节点编排、高 BDP 提速与全栈 `libwebrtc` 伪装硬化（`v0.9.0`）**：
+  - **统一声明式节点守护与单干线 MPLS 复用（`node` + `ctl`）**：通过单份 `node.conf` 统一编排 `Edge` / `Relay` 节点与多命名通道（`[channels.<id>]`），客户端 `LocalProxyFacade` 终身锚定本地端口实现 `0 RST` 秒级切流与回滚（`ctl status|switch|rollback|keygen`）；`TrunkIngressHub` 将多条独立业务电路收敛至**唯一一条外层 WebRTC 干线**，以 `0xFFFB` MPLS 标签执行 $O(1)$ 换标交换（支持 `TrunkRelay` 本机 `LocalExit`、正向 `TrunkExitForward`、反向 `TrunkExitReverse` 自动重并网），由端到端 **`A2-Lite`（P-256 ECDHE + HKDF-SHA256）** 提供越过中继的真前向安全 QUIC AEAD，并在纯海外段支持零加解密 **`PlainMPLS`**（配置解析层硬阻断任何涉及 `cn` 区域的明文干线）。
+  - **全栈对标 Chromium BoringSSL / `libwebrtc` 红蓝对抗伪装硬化**：
+    1. **着色 `passthrough` 零泄露与防重放放大**：传入 `--psk` 时自动启用首包 STUN 着色与 `PassthroughTxidFilter`（`8192` 槽 / `25s` TTL，跨端口重放 `+0` 出站套接字分配），并在回程实时将 `0x0101` STUN `XOR-MAPPED-ADDRESS` 重写为客户端真实外网地址（IPv4 `64B` ↔ IPv6 `76B`，彻底抹除中继隐藏内层 IP 泄露）。
+    2. **`≤ 1200B` 视频包长天花板与 `1024B` QUIC Initial（`patches/quinn-proto`）**：定制 `quinn-proto` 将内层 `MIN_INITIAL_SIZE` 收敛至 `1024B`（PTO 重传自动回退 `1200B` 保障跨版本滚动兼容），配合默认 `1128B` 内层 MTU 与外层 SRTP `≤ 1200B` 视频流限幅，实测代理/干线数据流 `> 1200B` 报文占比严格 **`0.00%`**。
+    3. **真实墙钟 90 kHz 视频时钟、精准 `P=1`/`M=1` 与空闲 Opus DTX**：视频 RTP 时间戳由真实墙钟推进（`800+ Mbps` 下与 `abs-send-time` 保持 `1.00×` 守恒），彻底移除 `PT=111` Opus 与编码视频分片上的 `0xB0` (`P=1`) 异常标志，将 `M=1` 严格对齐至 `180..1040B` 短帧尾包，并在常驻隧道静默期注入 `< 1 kbps` `PT=111` Opus DTX 舒适噪声帧与 `110..300ms` 活跃 TWCC 反馈。
+    4. **BoringSSL DTLS 1.3 记录与零 ICMP `LaneHunt`**：补齐 `ClientHello` `psk_key_exchange_modes (0x002d)` 与 ChaCha 优先 TLS 1.2 兼容套件序，非握手 DTLS 1.3 记录（`70B Ack` / `22B Alert`）改用 BoringSSL 原生 `L=0` (`0x2B`) 无填充封装，8B 证书序列号 + ECDSA High-S/Low-S 等概随机化，落选 `LaneHunt` 探测口转入 `850ms` `old_path_drains` 静默吸收在途回包（公网 **`0` 条 `ICMP Port Unreachable`**）。
+  - **高 BDP 吞吐与边缘触发稳定性加固**：新增 `--proxy-high-bdp`（`6/64/96 MiB` 流/连接窗口 + `64 KiB` 预读分帧 + `16 MiB` 主套接字缓冲）、`180ms` 空闲后 Brutal 平滑爬坡、确定性无状态重置、No-op 内层 QUIC 8B 包号/代数校验标签及全栈 `EPOLLET` 背压与 MBB `flow_addr` 解耦保护。
 - **零解密透传中继与全链路 `SIGHUP` 零断网热切换（`v0.8.0`）**：
   - **零解密透传中继（`relay --upstream-mode passthrough`）**：中继节点零加解密、零 PSK 依赖（`--psk` 可省略），以每客户端源端口独立固定出站 UDP 套接字执行 IPv6↔IPv4 双栈 `recvmmsg`/`sendmmsg` 批量转发；端到端 DTLS 1.3 + Dual-SSRC SRTP 与 `--lane-hunt` / 0ms MBB 直接贯穿客户端与最终出口，在 1 vCPU 中继节点上可将高负载 CPU 占比从双加密 `~75%` 降至 `~25%`（常驻内存 `~3 MB`）。
   - **`relay` 过渡期 `AB` 双模热切换（`--hot-config <PATH>` + `SIGHUP`）**：绝不关闭主监听端口，支持 `cloak ↔ passthrough ↔ bypass` 与上游地址/PSK 实时切换；切出时既有活跃会话在旧路径零丢包排空，新连接即时走新模式，旧会话归零后自动释放旧加密状态（另支持 `--passthrough-fallback` 双模共存）。
@@ -315,9 +324,9 @@ chmod 600 /tmp/webrtc-cloak.psk
 
 # C4. 零解密透传中继（零 PSK、零加解密、IPv6↔IPv4 双栈直通）+ SIGHUP 热切换
 ./webrtc-cloak relay \
-  --listen-host :: --listen-port 27418 \
+  --listen-host :: --listen-port 19643 \
   --upstream-mode passthrough \
-  --upstream-host 198.51.100.20 --upstream-port 27418 \
+  --upstream-host 198.51.100.20 --upstream-port 19643 \
   --hot-config /etc/webrtc-cloak/relay-hot.conf \
   --udp-batch 32
 # 修改 relay-hot.conf 后发送 kill -HUP <pid> 即可在 passthrough / cloak / bypass 与目标地址间不断网热切
@@ -354,6 +363,21 @@ chmod 600 /tmp/webrtc-cloak.psk
   --psk-file /tmp/webrtc-cloak.psk
 ```
 
+#### 模式 F：声明式多通道节点守护与单跨境干线 MPLS 复用（`node` + `ctl`）
+
+```bash
+# 1. 为各节点生成 P-256 身份密钥对（用于端到端 A2-Lite PFS 双向身份绑定）
+./webrtc-cloak ctl keygen --out /etc/webrtc-cloak/node.sk
+
+# 2. 启动统一节点守护进程（按 node.conf 自动拉起 LocalProxyFacade / TrunkIngress / TrunkRelay / TrunkExit）
+./webrtc-cloak node -c /etc/webrtc-cloak/node.conf
+
+# 3. 零断连查询状态、单通道切流（0 RST 平滑排空）或一键回滚
+./webrtc-cloak ctl status --sock /var/run/webrtc-cloak/ctl.sock
+./webrtc-cloak ctl switch main/via_edge_exit_b --sock /var/run/webrtc-cloak/ctl.sock
+./webrtc-cloak ctl rollback --sock /var/run/webrtc-cloak/ctl.sock
+```
+
 ### 3. 主要命令行参数
 
 | 参数 | 默认值 | 说明 |
@@ -367,7 +391,7 @@ chmod 600 /tmp/webrtc-cloak.psk
 | `--tcp-forward <LOCAL=TARGET>` *(仅 `proxy --client`, 可重复)* | 无 | 本地 L4 TCP 端口直通转发规则（如 `127.0.0.1:19443=example.com:443`） |
 | `--up` / `--down` *(仅 `proxy --client`)* | `100Mbps` / `300Mbps` | 客户端声明的上下行 Brutal 拥塞控制目标带宽（支持 `Kbps`/`Mbps`/`Gbps`） |
 | `--max-up` / `--max-down` *(仅 `proxy --server`)* | `500Mbps` / `500Mbps` | 服务端允许的上下行 Brutal 带宽硬上限 |
-| `--proxy-mtu <BYTES>` *(仅 `proxy`)* | 自动推导 | 可选覆写内层 QUIC 最大 UDP 载荷 MTU |
+| `--proxy-mtu <BYTES>` / `--proxy-high-bdp` *(仅 `proxy`)* | 自动推导 (`1128`) / 关闭 | 可选覆写内层 QUIC MTU，或开启高 BDP 大窗口（`6/64/96 MiB` 流/连接窗口 + `64 KiB` 用户态预读缓冲） |
 | `--acl-allow` / `--acl-deny <CIDR[:PORT]>` *(仅 `proxy --server`, 可重复)* | 默认拒绝私网 | 解析后出站目标 CIDR/端口 ACL 规则；配合 `--allow-private`（允许私网/回环）与 `--outbound-ipv4-only` |
 | `--upstream-mode <passthrough\|bypass\|cloak\|reverse>` *(仅 `relay`)* | `bypass` | 中继出站形态：`passthrough`（零解密纯 L4 透传）、`bypass`（裸 UDP + 带外 STUN）、`cloak`（二段 WebRTC 加密）或 `reverse`（监听反向出口拨入） |
 | `--hot-config <PATH>` *(支持 `relay` 与 `proxy --client`)* | 关闭 | 热切换配置文件路径（支持 `key=value` 与扁平 JSON）；收到 Unix `SIGHUP` 时无感热切目标/模式/PSK/带宽（`proxy --client` 可选 `--hot-switch-timeout <SECS>`，默认 `12s`） |
@@ -435,19 +459,19 @@ chmod 600 /tmp/webrtc-cloak.psk
 
 ```bash
 cd webrtc-cloak-rs
-cargo test --all-targets                                          # 63 项协议不变式、内嵌代理、透传中继、热切换、反向隧道与安全回归测试
-cargo test --no-default-features --all-targets                    # 51 项精简纯 UDP 封装模式回归测试
-cargo build --release                                             # 编译默认全功能 Release 版本（含 embedded-proxy）
+cargo test --all-targets                                          # 89 项协议不变式、单干线 MPLS、A2-Lite PFS、内嵌代理、透传热切与红蓝伪装回归测试
+cargo test --no-default-features --all-targets                    # 62 项精简纯 UDP 封装模式回归测试
+cargo build --release                                             # 编译默认全功能 Release 版本（含 embedded-proxy 与单干线编排）
 cargo build --release --no-default-features                       # 可选：裁剪 quinn-proto，编译极简纯 UDP 封装版本
 rustup target add x86_64-unknown-linux-musl                       # 可选：交叉编译 Linux 静态 musl
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
-> 注：macOS 默认 `ulimit -n` 为 `256`，并发运行 63 项网络集成测试前建议先执行 `ulimit -n 4096`。
+> 注：macOS 默认 `ulimit -n` 为 `256`，并发运行 89 项网络集成测试前建议先执行 `ulimit -n 4096`。
 
 ```text
 .
-├── .github/workflows/                     # CI 门禁 + 16 架构 Release 自动发布 + GitHub Pages 部署
+├── .github/workflows/                     # CI 门禁 (含 32 位 armv5te 检查) + 16 架构 Release 自动发布 + GitHub Pages 部署
 ├── docs/
 │   ├── stealth-fingerprint-profile.svg    # 1. 双 SSRC 包长分布与抗探测特征图
 │   ├── mbb-zero-loss-rotation.svg         # 2. V4.0 MBB 无感轮换时序折线图
@@ -455,26 +479,30 @@ cargo build --release --target x86_64-unknown-linux-musl
 │   ├── bandwidth-overhead.svg             # 4. 带宽损耗与外层流量放大折线图
 │   └── benchmark-performance.svg          # 5. 多平台加解密算力与全隧道环回跑分图
 ├── README.md                              # 项目说明、全模式指南、SIMD 矩阵与实测对比
-├── SPEC.md                                # V4.0 / v0.8.0 线格式、密码学、全模式、透传热切换与状态机规范
+├── SPEC.md                                # V4.0 / v0.9.0 线格式、密码学、单干线 MPLS、伪装硬化与状态机规范
 ├── webrtc-cloak-demo.html                 # 交互式协议原理演示页（离线 / GitHub Pages）
 ├── LICENSE                                # MIT 开源许可证
 └── webrtc-cloak-rs/                       # 纯 Rust 源码工程（零 C 外部库依赖 / 零 OpenSSL）
     ├── .cargo/config.toml                 # 跨架构静态 musl / AVX-512 ChaCha20 运行时开关
     ├── Cargo.toml                         # 默认启用 embedded-proxy，支持 --no-default-features 裁剪
     ├── patches/
-    │   ├── dimpl/                         # Chrome/BoringSSL DTLS 1.3 GREASE、0% HRR、RFC 9147 内层填充与抗损坏补丁
+    │   ├── dimpl/                         # BoringSSL DTLS 1.3 GREASE、0% HRR、L=0 Ack/Alert、High-S/Low-S ECDSA 与抗损坏补丁
+    │   ├── quinn-proto/                   # 1024B MIN_INITIAL_SIZE（PTO 自动回退 1200B）对齐 libwebrtc <=1200B 视频天花板
     │   ├── polyval/                       # x86 两级 PCLMULQDQ (AVX + Legacy SSE2) 与真实后端探针补丁
     │   └── poly1305/                      # 全 64 位架构常时间 radix-2^44 (u64/u128) Poly1305 补丁
     └── src/
         ├── main.rs                        # CLI 参数解析 (pico-args) 与全子命令分发
-        ├── constants.rs                   # 跨模块共享的协议契约、帧魔数、缓冲与双端耦合时序常量
+        ├── constants.rs                   # 跨模块协议契约、帧魔数、跨 32/64 位 PortableAtomicU64 与时序常量
         ├── hot_reload.rs                  # 零依赖热切换配置文件解析器（key=value / 扁平 JSON）与校验
         ├── bench_tools.rs                 # cpu (真实 SIMD 后端) / bench / sink / loadgen 诊断工具
-        ├── protocol/                      # 域隔离 STUN / dimpl DTLS 1.3+1.2 / X.509 / 动态 RFC 8285 双 SSRC SRTP / SRTCP / SIGHUP 自管道
-        ├── client/                        # 客户端 mio 循环、1-RTT 黑洞迁移、MBB 状态机、分槽令牌隔离、ECMP 优车道与测试
+        ├── control/                       # 声明式 node.conf 解析、反 SSRF 校验与本地 Unix 套接字控制协议 (ctl)
+        ├── node/                          # 统一多通道节点守护进程、永久本地门面 (LocalProxyFacade) 与共享中继复用
+        ├── trunk/                         # 单跨境干线 MPLS 复用 (TrunkIngress / TrunkRelay / TrunkExit / PlainMPLS / VIP-DRR)
+        ├── protocol/                      # 域隔离 STUN (含透传重写校验) / dimpl DTLS 1.3 / 墙钟双 SSRC SRTP (<=1200B & DTX) / SRTCP
+        ├── client/                        # 客户端 mio 循环、1-RTT 黑洞迁移、MBB 状态机、零 ICMP ECMP 优车道与测试
         ├── server/                        # 服务端 mio 循环、SeenTxidCache、HuntUfragTable 墓碑、过渡期透传分流与 Silent Drop
-        ├── proxy/                         # 可选零回环内嵌类 Hy2 代理（No-op quinn-proto、Brutal、Linux timerfd、SOCKS5、MBB 热切换、ACL、反向模式）
-        ├── relay/                         # 原生单进程零回环中继（passthrough 零解密透传 / bypass / cloak / reverse + AB 热切换）与测试
+        ├── proxy/                         # 零回环内嵌代理（A2-Lite PFS / No-op quinn-proto、Brutal、高 BDP 窗口、SOCKS5、ACL）
+        ├── relay/                         # 原生单进程零回环中继（着色防重放 passthrough / bypass / cloak / reverse + AB 热切）
         ├── reverse/                       # 原生 L4 UDP 反向隧道模式 (entry / agent, 0xFFFB/0xFFFA 多流复用) 与测试
         ├── bypass/                        # 一级旁路直通模式（极简 68B 带外 STUN ECMP 抽卡 + 原始 UDP 零损耗透传）
         ├── udp_batch.rs                   # 可选 Linux recvmmsg/sendmmsg 批量收发引擎 (--udp-batch)

@@ -40,6 +40,7 @@ const EXT_EXTENDED_MASTER_SECRET: u16 = 0x0017;
 const EXT_SESSION_TICKET: u16 = 0x0023;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002B;
 const EXT_COOKIE: u16 = 0x002C;
+const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 0x002D;
 const EXT_KEY_SHARE: u16 = 0x0033;
 const EXT_RENEGOTIATION_INFO: u16 = 0xFF01;
 
@@ -59,13 +60,24 @@ const CHROME_SIGALGS: [u16; 8] = [
     0x0601, // rsa_pkcs1_sha512
 ];
 
-const CHROME_COMPAT_SUITES: [u16; 8] = [
+const CHROME_COMPAT_SUITES_AES: [u16; 8] = [
     0xC02B, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
     0xC02F, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
     0xC02C, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
     0xC030, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
     0xCCA9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
     0xCCA8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+    0xC013, // TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+    0xC014, // TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
+];
+
+const CHROME_COMPAT_SUITES_CHACHA: [u16; 8] = [
+    0xCCA9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+    0xCCA8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+    0xC02B, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+    0xC02F, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+    0xC02C, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+    0xC030, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
     0xC013, // TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
     0xC014, // TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
 ];
@@ -134,14 +146,22 @@ impl HybridClientHello {
         let grease_ext1 = GREASE_VALUES[g1_idx];
         let grease_ext2 = GREASE_VALUES[g2_idx];
 
-        // cipher_suites: exact Chrome/BoringSSL order matching dtls13/client.rs
-        // ([GREASE, 1301, 1302, 1303, c02b, c02f, c02c, c030, cca9, cca8, c013, c014]).
+        // cipher_suites: exact Chrome/BoringSSL hardware-consistent order matching dtls13/client.rs
         let mut suites: ArrayVec<u16, 16> = ArrayVec::new();
         let _ = suites.try_push(grease_cs);
-        for cs in config.dtls13_cipher_suites() {
+        let mut chacha_first = false;
+        for (idx, cs) in config.dtls13_cipher_suites().enumerate() {
+            if idx == 0 && cs.suite().as_u16() == 0x1303 {
+                chacha_first = true;
+            }
             let _ = suites.try_push(cs.suite().as_u16());
         }
-        for &compat in &CHROME_COMPAT_SUITES {
+        let compat_list = if chacha_first {
+            &CHROME_COMPAT_SUITES_CHACHA
+        } else {
+            &CHROME_COMPAT_SUITES_AES
+        };
+        for &compat in compat_list {
             if !suites.contains(&compat) {
                 let _ = suites.try_push(compat);
             }
@@ -222,8 +242,12 @@ impl HybridClientHello {
         ext_buf.push(0);
         ext_entries.push((EXT_RENEGOTIATION_INFO, start, ext_buf.len()));
 
-        // 9. session_ticket (empty, standard Chrome WebRTC ClientHello)
+        // 9. session_ticket (empty) + 10. psk_key_exchange_modes ([0x01, 0x01] = psk_dhe_ke)
         ext_entries.push((EXT_SESSION_TICKET, ext_buf.len(), ext_buf.len()));
+        let start = ext_buf.len();
+        ext_buf.push(0x01);
+        ext_buf.push(0x01);
+        ext_entries.push((EXT_PSK_KEY_EXCHANGE_MODES, start, ext_buf.len()));
 
         // 10. GREASE extension #2 (1 zero byte per RFC 8701)
         let start = ext_buf.len();

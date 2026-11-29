@@ -60,7 +60,13 @@ const SRTP_PAD_NORMAL_MAX: usize = 63;
 /// 溢入视频 SSRC (`PT=96`) 的微小包（如高频 QUIC ACK）触发真实视频分片展宽的明文长度阈值（字节）。
 const SRTP_PAD_TINY_VIDEO_THRESHOLD: usize = 160;
 /// 溢入视频 SSRC 的微小包最大展宽上限（字节，用于无 MTU 限制时估算 headroom）。
-const SRTP_PAD_TINY_VIDEO_MAX: usize = 1040;
+const SRTP_PAD_TINY_VIDEO_MAX: usize = 380;
+/// Chromium `libwebrtc` (`kVideoMtu = 1200`) 外层 SRTP UDP 载荷硬上限（字节）。
+const LIBWEBRTC_VIDEO_MTU_CEILING: usize = 1200;
+/// 代理帧尾短包最大内层负载阈值（字节，匹配 `Proxy` `500..=979B` 帧尾整形并驱动 `M=1` 关帧）。
+const VIDEO_TAIL_PKT_MAX_LEN: usize = 1040;
+/// 视频帧到达标称周期后等待短尾包自然关帧的宽限窗口（90 kHz ticks = 15ms）。
+const VIDEO_TAIL_CATCH_GRACE_90K: u64 = 1350;
 /// SRTP 48 位扩展序列号硬上限（触及前强制轮换密钥，杜绝 Nonce 回绕）。
 const MAX_SRTP_EXT_SEQ: u64 = 0xFFFF_FFFF_FF00;
 /// SRTCP 31 位索引硬上限（触及前强制轮换密钥，杜绝 Nonce 回绕）。
@@ -214,6 +220,7 @@ pub struct SrtpCloakCipher {
     pub(super) cur_frame_max_pkts: u16,
     pub(super) last_audio_frame: u64,
     pub(super) last_audio_wall_ms: u64,
+    pub(super) last_audio_dbov: u8,
     pub(super) video_tx_since_rtcp: u64,
     pub(super) audio_tx_since_rtcp: u64,
     pub(super) rx_initialized: bool,
@@ -331,6 +338,7 @@ impl SrtpCloakCipher {
             cur_frame_max_pkts: init_max_pkts,
             last_audio_frame: u64::MAX,
             last_audio_wall_ms: u64::MAX,
+            last_audio_dbov: 34,
             video_tx_since_rtcp: 0,
             audio_tx_since_rtcp: 0,
             rx_initialized: false,
@@ -514,7 +522,17 @@ impl SrtpCloakCipher {
     ///   [16B AEAD / MAC Tag]
     #[inline]
     pub fn wrap_into(&mut self, plaintext: &[u8], out: &mut [u8]) -> Option<usize> {
-        self.wrap_inner(None, None, false, plaintext, out)
+        self.wrap_inner(None, None, false, plaintext, out, Instant::now())
+    }
+
+    #[inline]
+    pub fn wrap_into_at(
+        &mut self,
+        plaintext: &[u8],
+        out: &mut [u8],
+        now: Instant,
+    ) -> Option<usize> {
+        self.wrap_inner(None, None, false, plaintext, out, now)
     }
 
     /// Zero-allocation wrap of a reverse-tunnel multiplexed UDP flow packet
@@ -527,12 +545,24 @@ impl SrtpCloakCipher {
         plaintext: &[u8],
         out: &mut [u8],
     ) -> Option<usize> {
+        self.wrap_reverse_data_into_at(flow_id, plaintext, out, Instant::now())
+    }
+
+    #[inline]
+    pub fn wrap_reverse_data_into_at(
+        &mut self,
+        flow_id: u32,
+        plaintext: &[u8],
+        out: &mut [u8],
+        now: Instant,
+    ) -> Option<usize> {
         self.wrap_inner(
             Some(SRTP_REVERSE_DATA_MAGIC),
             Some(flow_id),
             false,
             plaintext,
             out,
+            now,
         )
     }
 
@@ -592,7 +622,7 @@ impl SrtpCloakCipher {
         {
             return None;
         }
-        self.wrap_inner(Some(magic), None, no_pad, payload, out)
+        self.wrap_inner(Some(magic), None, no_pad, payload, out, Instant::now())
     }
 
     #[inline]
@@ -603,11 +633,12 @@ impl SrtpCloakCipher {
         no_pad: bool,
         plaintext: &[u8],
         out: &mut [u8],
+        now: Instant,
     ) -> Option<usize> {
-        let is_control = control_magic.is_some();
+        let is_control = matches!(control_magic, Some(m) if m != SRTP_REVERSE_DATA_MAGIC);
         let prefix_len = if rev_flow_id.is_some() {
             SRTP_REV_DATA_PREFIX_LEN
-        } else if is_control {
+        } else if control_magic.is_some() {
             SRTP_CTRL_PREFIX_LEN
         } else {
             SRTP_DATA_PREFIX_LEN
@@ -620,7 +651,7 @@ impl SrtpCloakCipher {
         }
 
         let rnd = self.next_rng();
-        let elapsed = self.t0.elapsed();
+        let elapsed = now.saturating_duration_since(self.t0);
         let wall_ms = elapsed.as_millis() as u64;
         let audio_frame = wall_ms / AUDIO_FRAME_MS;
         // Jittered audio/video split threshold (180..=307B) + strict RFC 7587 <=50pps Opus cap
@@ -633,13 +664,12 @@ impl SrtpCloakCipher {
 
         // Multi-element RFC 8285 One-Byte RTP Header Extensions matching Chrome libwebrtc:
         //   Audio (PT=111): ID=1 (ssrc-audio-level) + ID=3 (twcc) [+ ID=4 (sdes:mid="0") on opening pkts] -> 24B
-        //   Video (PT=96) : ID=2 (abs-send-time)    + ID=3 (twcc) [+ ID=4 (sdes:mid="1") on opening/keyframe pkts] -> 24B / 28B
-        // Automatically degrades 28B -> 24B -> 20B (TWCC-only) when an external tunnel packet is right at MTU.
+        //   Video (PT=96) : ID=2 (abs-send-time)    + ID=3 (twcc) [+ ID=4 (sdes:mid="1") on opening pkts] -> 24B / 28B
+        // Real libwebrtc attaches sdes:mid on initial packets until RTCP acknowledgement, then omits it.
         let want_mid = if use_audio {
             self.audio_tx_ext_seq.saturating_sub(self.tx_audio_init_seq) < 12
         } else {
-            self.tx_ext_seq.saturating_sub(self.tx_video_init_seq) < 16
-                || (!self.video_frame_open && ((rnd >> 44) & 0x0F) == 0)
+            self.tx_ext_seq.saturating_sub(self.tx_video_init_seq) < 24
         };
         let desired_hdr_len: usize = if !use_audio && want_mid { 28 } else { 24 };
         let max_allowed = {
@@ -662,29 +692,38 @@ impl SrtpCloakCipher {
             return None; // Prevents IPv4 fragmentation & guides inner QUIC DPLPMTUD cleanly
         };
         let base_total = hdr_len + prefix_len + SRTP_TAG_LEN + plaintext.len();
-        let headroom = if self.max_wire_udp > 0 {
-            self.max_wire_udp.saturating_sub(base_total)
+        // Enforce Chromium libwebrtc's kVideoMtu = 1200B outer SRTP UDP ceiling whenever the
+        // unpadded frame fits in <= 1200B (100% of Proxy & Trunk traffic), while allowing explicit
+        // >1200B raw UDP pass-through frames up to `max_wire_udp`.
+        let wire_cap = if base_total <= LIBWEBRTC_VIDEO_MTU_CEILING {
+            if self.max_wire_udp > 0 {
+                self.max_wire_udp.min(LIBWEBRTC_VIDEO_MTU_CEILING)
+            } else {
+                LIBWEBRTC_VIDEO_MTU_CEILING
+            }
+        } else if self.max_wire_udp > 0 {
+            self.max_wire_udp
         } else {
-            SRTP_PAD_TINY_VIDEO_MAX
-        }
-        .min(out.len().saturating_sub(base_total))
-        .min(MAX_IPV4_UDP_PAYLOAD.saturating_sub(base_total));
+            base_total + SRTP_PAD_LARGE_MAX
+        };
+        let headroom = wire_cap
+            .saturating_sub(base_total)
+            .min(out.len().saturating_sub(base_total))
+            .min(MAX_IPV4_UDP_PAYLOAD.saturating_sub(base_total));
         let eff_len = plaintext.len() + if is_control { SRTP_DATA_PREFIX_LEN } else { 0 };
 
         let pad_len: usize = if no_pad || headroom == 0 {
             0
         } else if !use_audio && !is_control && eff_len < SRTP_PAD_TINY_VIDEO_THRESHOLD {
             // Tiny packets spilling past the 50pps Opus audio cap onto Video PT=96 (e.g. high-rate
-            // QUIC ACKs): widen into realistic video slice sizes (5% short 70..180B, 70% medium
-            // triangular 160..660B, 25% large video slice 580..1040B) so PT=96 never produces
-            // sub-MTU 3-packet micro-frames or <150B razor spikes.
+            // QUIC ACKs on both Proxy and 0xFFFB Trunk): pad to realistic libwebrtc BWE/pacing
+            // probe sizes (~185..285B outer SRTP, plus 15% medium slice ~290..450B) without 11x
+            // uplink bandwidth inflation or <150B razor spikes.
             let bucket = (rnd >> 52) % 100;
-            let (raw_min, raw_max) = if bucket < 5 {
-                (70usize, 180usize)
-            } else if bucket < 75 {
-                (160usize, 660usize)
+            let (raw_min, raw_max) = if bucket < 85 {
+                (105usize, 205usize)
             } else {
-                (580usize, SRTP_PAD_TINY_VIDEO_MAX)
+                (210usize, SRTP_PAD_TINY_VIDEO_MAX)
             };
             let max_p = headroom.min(raw_max);
             let min_p = max_p.min(raw_min);
@@ -723,14 +762,19 @@ impl SrtpCloakCipher {
             let a_ts = self
                 .audio_ts_base
                 .wrapping_add((audio_frame.wrapping_mul(AUDIO_TICKS_PER_FRAME)) as u32);
-            let m: u8 = if self.last_audio_wall_ms == u64::MAX
+            let is_dtx_silence = is_control && plaintext.is_empty();
+            let m: u8 = if is_dtx_silence {
+                0x00
+            } else if self.last_audio_wall_ms == u64::MAX
                 || wall_ms.saturating_sub(self.last_audio_wall_ms) >= AUDIO_TALKSPURT_GAP_MS
             {
                 RTP_MARKER_BIT
             } else {
                 0x00
             };
-            self.last_audio_wall_ms = wall_ms;
+            if !is_dtx_silence {
+                self.last_audio_wall_ms = wall_ms;
+            }
             // Orthogonal AEAD Nonce domain (`dir | 0x40`) + high-16-bit disjoint Audio SSRC
             (
                 es,
@@ -744,10 +788,10 @@ impl SrtpCloakCipher {
             let es = self.tx_ext_seq;
             self.tx_ext_seq += 1;
             self.video_tx_since_rtcp += 1;
-            // v0.7 Quantized 30/60 FPS 90 kHz virtual video frame clock with STRICT RFC 3550 M=1
-            // causality: consecutive video frames ALWAYS advance by >= 1320 ticks (<= 68 FPS,
-            // 0.00% >200 FPS or +1/+2 tick bursts), and frame boundaries close on frame-slot age
-            // or varied per-frame packet caps (6..19 small / 18..56 large) — zero 3-pkt micro-frames!
+            // Wall-clock-conserved 30/60 FPS 90 kHz video clock (1.000x synchronized with
+            // cleartext abs-send-time at ANY bitrate up to multi-Gbps) + Proxy frame-tail M=1 alignment:
+            //   - Never advances ahead of wall_90k by more than 1 frame slot (zero relativistic drift);
+            //   - Preferentially closes frames with M=1 on genuine 180..1040B frame-tail packets.
             let wall_90k: u64 = ((elapsed.as_nanos() * VIDEO_CLOCK_KHZ) / 1_000_000) as u64;
             let jitter_span = VIDEO_FRAME_JITTER_HALF_90K * 2 + 1;
             let min_step = self
@@ -755,6 +799,8 @@ impl SrtpCloakCipher {
                 .saturating_sub(VIDEO_FRAME_JITTER_HALF_90K)
                 + ((rnd >> 16) % jitter_span);
             let is_large_pkt = plaintext.len() >= VIDEO_SMALL_PKT_THRESHOLD;
+            let is_tail_pkt =
+                !is_control && (180..VIDEO_TAIL_PKT_MAX_LEN).contains(&plaintext.len());
             let (frame_ts, m): (u64, u8) = if !self.video_frame_open {
                 let start_ts = if self.last_closed_video_ts == u64::MAX {
                     wall_90k
@@ -789,11 +835,19 @@ impl SrtpCloakCipher {
             } else {
                 if is_large_pkt && !self.cur_frame_has_large {
                     self.cur_frame_has_large = true;
-                    self.cur_frame_max_pkts = VIDEO_LARGE_FRAME_PKTS_MIN
-                        + (((rnd >> 8) as u16) % VIDEO_LARGE_FRAME_PKTS_SPAN);
                 }
+                let next_pkt_count = self.frame_pkt_count.saturating_add(1);
                 let wall_age_90k = wall_90k.saturating_sub(self.cur_frame_opened_wall_90k);
-                if wall_age_90k >= VIDEO_MAX_FRAME_AGE_90K {
+                let wall_caught_up = wall_90k >= self.cur_video_ts;
+                let slot_elapsed = wall_90k
+                    >= self
+                        .cur_video_ts
+                        .saturating_add(self.cur_frame_close_age_90k);
+                let grace_expired = wall_90k
+                    >= self
+                        .cur_video_ts
+                        .saturating_add(self.cur_frame_close_age_90k + VIDEO_TAIL_CATCH_GRACE_90K);
+                if wall_age_90k >= VIDEO_MAX_FRAME_AGE_90K && wall_caught_up {
                     // Long idle gap (>66ms): start fresh frame cleanly >= min_step ahead
                     let start_ts = wall_90k.max(self.cur_video_ts.wrapping_add(min_step));
                     self.cur_frame_opened_wall_90k = wall_90k;
@@ -807,21 +861,21 @@ impl SrtpCloakCipher {
                         self.cur_frame_close_age_90k = min_step;
                         self.cur_frame_has_large = true;
                         self.frame_pkt_count = 1;
-                        self.cur_frame_max_pkts = VIDEO_LARGE_FRAME_PKTS_MIN
-                            + (((rnd >> 8) as u16) % VIDEO_LARGE_FRAME_PKTS_SPAN);
                         (start_ts, 0x00)
                     }
-                } else if wall_age_90k >= self.cur_frame_close_age_90k
-                    || self.frame_pkt_count >= self.cur_frame_max_pkts
+                } else if next_pkt_count >= 4
+                    && ((is_tail_pkt && wall_caught_up)
+                        || (slot_elapsed && (!self.cur_frame_has_large || grace_expired)))
                 {
-                    // Close current frame with M=1 as its FINAL packet; next frame advances >= min_step!
+                    // Close current frame with M=1 preferentially on its short frame-tail packet,
+                    // governed by real wall-clock so high-BDP bursts never exceed 1.00x real-time!
                     let close_ts = self.cur_video_ts;
                     self.video_frame_open = false;
                     self.last_closed_video_ts = close_ts;
                     self.frame_pkt_count = 0;
                     (close_ts, RTP_MARKER_BIT)
                 } else {
-                    self.frame_pkt_count = self.frame_pkt_count.saturating_add(1);
+                    self.frame_pkt_count = next_pkt_count;
                     (self.cur_video_ts, 0x00)
                 }
             };
@@ -834,8 +888,12 @@ impl SrtpCloakCipher {
         let twcc = self.tx_twcc_seq;
         self.tx_twcc_seq = self.tx_twcc_seq.wrapping_add(1);
 
-        // 12B standard Chrome RTP header: 0x90 (V=2, P=0, X=1, CC=0), or ~12.5% 0xB0 (P=1) when padded
-        let use_rtp_pad_bit = !no_pad && pad_len >= 4 && ((rnd >> 48) & 0x07) == 0;
+        // RFC 3550 P=1 (0xB0) ONLY on padded small PT=96 BWE/pacing probe packets (0.00% on PT=111
+        // Opus audio and 0.00% on normal encoded PT=96 video media slices, matching real libwebrtc!).
+        let is_bwe_pad_probe =
+            !use_audio && !is_control && eff_len < SRTP_PAD_TINY_VIDEO_THRESHOLD && marker == 0;
+        let use_rtp_pad_bit =
+            !no_pad && is_bwe_pad_probe && pad_len >= 16 && ((rnd >> 48) & 0x01) == 0;
         out[0] = if use_rtp_pad_bit {
             RTP_V2_EXT_BYTE | RTP_PADDING_FLAG_BIT
         } else {
@@ -857,8 +915,19 @@ impl SrtpCloakCipher {
             out[17..19].copy_from_slice(&twcc.to_be_bytes());
             out[19] = 0x00;
         } else if use_audio {
-            // Audio (24B): ID=1 ssrc-audio-level (V=1 + 20..55 dBov) + ID=3 twcc [+ ID=4 mid="0"]
-            let audio_level = 0x80u8 | (20 + (((rnd >> 40) as u8) % 36));
+            // Audio (24B): correlated syllable envelope ssrc-audio-level + V=0 on DTX comfort noise
+            let audio_level = if is_control && plaintext.is_empty() {
+                62 + (((rnd >> 40) as u8) % 14) // V=0 muted comfort noise (62..75 dBov)
+            } else {
+                let step = (((rnd >> 40) as i16) % 7) - 3;
+                let next_db = (self.last_audio_dbov as i16 + step).clamp(22, 56) as u8;
+                self.last_audio_dbov = next_db;
+                if next_db >= 51 {
+                    next_db // V=0 inter-syllable valley
+                } else {
+                    0x80u8 | next_db // V=1 active speech
+                }
+            };
             out[16] = RTP_AUDIO_LEVEL_EXT_ID_LEN;
             out[17] = audio_level;
             out[18] = RTP_TWCC_EXT_ID_LEN;

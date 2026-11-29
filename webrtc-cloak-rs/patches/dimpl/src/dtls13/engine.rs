@@ -1093,23 +1093,22 @@ impl Engine {
             });
         }
 
-        // Build DTLSInnerPlaintext: content || content_type(1) || zeros[0..pad] (RFC 9147 §4.2)
-        // Random encrypted record padding eliminates constant-length DTLS 1.3 ciphertext
-        // fingerprints (72B Server ACK, 24B close_notify, constant 709B/506B handshake flights).
+        // Build DTLSInnerPlaintext: content || content_type(1) [|| zeros for multi-record Handshake]
+        // Real BoringSSL/NSS never zero-pads standalone DTLS 1.3 ACK or Alert records (and omits the
+        // 2-byte explicit length field via L=0 on terminal records).
         fragment.push(content_type.as_u8());
 
         let suite = self.suite_provider();
         let tag_len = suite.tag_len();
+        let use_explicit_len = content_type == ContentType::Handshake;
+        let hdr_len: usize = if use_explicit_len { 5 } else { 3 };
 
         let max_pad_budget = self
             .config
             .mtu()
-            .saturating_sub(5 + fragment.len() + tag_len);
+            .saturating_sub(hdr_len + fragment.len() + tag_len);
         let pad_len = match content_type {
-            ContentType::Alert => 4 + (self.rng.random::<u8>() as usize % 44),
-            ContentType::Ack => 6 + (self.rng.random::<u8>() as usize % 50),
             ContentType::Handshake => 4 + (self.rng.random::<u8>() as usize % 36),
-            ContentType::ApplicationData => 0,
             _ => 0,
         }
         .min(max_pad_budget);
@@ -1136,12 +1135,12 @@ impl Engine {
         // Construct the nonce: iv XOR padded_seq
         let nonce = Nonce::xor(&keys.iv, seq);
 
-        // Build the unified header for AAD
-        // Always use S=1 (2-byte seq) and L=1 (length present)
+        // Build the unified header for AAD (L=1 for coalesced Handshake, L=0 for terminal Ack/Alert/AppData)
         let epoch_bits = (epoch & 0x03) as u8;
+        let len_bit: u8 = if use_explicit_len { 0b0000_0100 } else { 0 };
         let flags: u8 = 0b0010_0000
             | 0b0000_1000 // S=1
-            | 0b0000_0100 // L=1
+            | len_bit
             | epoch_bits;
 
         let ciphertext_len = fragment.len() + tag_len;
@@ -1149,9 +1148,11 @@ impl Engine {
         let mut header_buf = [0u8; 5];
         header_buf[0] = flags;
         header_buf[1..3].copy_from_slice(&(seq as u16).to_be_bytes());
-        header_buf[3..5].copy_from_slice(&(ciphertext_len as u16).to_be_bytes());
+        if use_explicit_len {
+            header_buf[3..5].copy_from_slice(&(ciphertext_len as u16).to_be_bytes());
+        }
 
-        let aad = Aad::new_dtls13(&header_buf);
+        let aad = Aad::new_dtls13(&header_buf[..hdr_len]);
 
         // Save sn_key before losing mutable borrow of keys
         let mut sn_key = [0u8; 32];
@@ -1174,8 +1175,8 @@ impl Engine {
             [0u8; 16] // degenerate case: no masking if ciphertext too short
         };
 
-        // Unified header: flags(1) + seq(2) + length(2) = 5 bytes
-        let record_wire_len = 5 + fragment.len();
+        // Unified header: 5 bytes when L=1, 3 bytes when L=0
+        let record_wire_len = hdr_len + fragment.len();
 
         let can_append = !self.datagram_sealed
             && self
@@ -1239,16 +1240,19 @@ impl Engine {
         if can_append {
             let last = self.queue_tx.back_mut().unwrap();
             let header_start = last.len();
-            record.serialize(&fragment, last);
+            record.serialize_with_len_flag(&fragment, last, use_explicit_len);
             // Apply record number encryption: XOR mask over seq bytes
             // Seq bytes are at offset header_start+1..header_start+3
             last[header_start + 1] ^= sn_mask[0];
             last[header_start + 2] ^= sn_mask[1];
+            if !use_explicit_len {
+                self.datagram_sealed = true;
+            }
         } else {
-            self.datagram_sealed = false;
+            self.datagram_sealed = !use_explicit_len;
             let mut buffer = self.buffers_free.pop();
             buffer.clear();
-            record.serialize(&fragment, &mut buffer);
+            record.serialize_with_len_flag(&fragment, &mut buffer, use_explicit_len);
             // Apply record number encryption: XOR mask over seq bytes
             buffer[1] ^= sn_mask[0];
             buffer[2] ^= sn_mask[1];

@@ -7,8 +7,8 @@ use super::handlers::{
 use super::registry::WorkerCmd;
 use super::worker::ServerWorker;
 use super::{
-    alloc_token, deregister_backend, log, record_server_media_bytes, BackendPipe, ServerHook,
-    ServerState, MAX_FORWARD_HOPS, OLD_PEER_DRAIN_TTL,
+    alloc_token_unused, deregister_backend, log, record_server_media_bytes, BackendPipe,
+    ServerHook, ServerState, MAX_FORWARD_HOPS, OLD_PEER_DRAIN_TTL,
 };
 use crate::constants::{PATH_CHALLENGE_OP_RESP, PATH_CHALLENGE_PAYLOAD_LEN};
 use crate::protocol::{compute_handover_proof, SrtpFrame};
@@ -228,7 +228,11 @@ impl ServerWorker {
                     }
                 }
                 WorkerCmd::MigrateInstall { mut sess } => {
-                    let new_tok = alloc_token(&mut self.next_token_id);
+                    let new_tok = alloc_token_unused(
+                        &mut self.next_token_id,
+                        &self.sessions_by_token,
+                        &self.plain_sessions,
+                    );
                     if let BackendPipe::Owned(ref mut sock) = sess.backend {
                         let _ = self
                             .poll

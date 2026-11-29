@@ -7,15 +7,15 @@ use super::dtls::{
 use super::lane_hunt::{HuntPurpose, MbbHuntReason};
 use super::worker::ClientWorker;
 use super::{
-    alloc_token, cancel_standby_for_client, is_client_in_trickle, log, make_udp_socket,
+    alloc_token_unused, cancel_standby_for_client, is_client_in_trickle, log, make_udp_socket,
     HandshakeState, OldPathDrain, ACTIVE_ROTATE_WINDOW_SECS, CLIENT_HANDOVER_MIN_RETRY_MS,
-    CLIENT_MIG_ECHO_INTERVAL_MS, CLIENT_SRTCP_ACTIVE_MAX_MS, CLIENT_SRTCP_ACTIVE_MIN_MS,
-    KA_MAX_RETRIES, KA_MAX_RETRIES_DAMPED, MAX_DRAINING_SESSIONS, RECENT_ROTATION_DAMP_SECS,
-    TRICKLE_WINDOW_5MIN_SECS,
+    CLIENT_IDLE_DTX_MAX_MS, CLIENT_IDLE_DTX_MIN_MS, CLIENT_MIG_ECHO_INTERVAL_MS,
+    CLIENT_SRTCP_ACTIVE_MAX_MS, CLIENT_SRTCP_ACTIVE_MIN_MS, KA_MAX_RETRIES, KA_MAX_RETRIES_DAMPED,
+    MAX_DRAINING_SESSIONS, RECENT_ROTATION_DAMP_SECS, TRICKLE_WINDOW_5MIN_SECS,
 };
 use crate::constants::{
     unspecified_addr_for, BLACKHOLE_DRAIN_SECS, CLOSING_DRAIN_MS, DTLS_IDLE_TIMEOUT_THRESHOLD_SECS,
-    POST_BYE_CLOSING_DRAIN_MS, SOCK_BUF_8MIB, SRTCP_ACTIVE_MEDIA_WINDOW_SECS, SRTCP_IDLE_MAX_MS,
+    POST_BYE_CLOSING_DRAIN_MS, SOCK_BUF_16MIB, SRTCP_ACTIVE_MEDIA_WINDOW_SECS, SRTCP_IDLE_MAX_MS,
     SRTCP_IDLE_MIN_MS, SRTCP_LONG_TRICKLE_MAX_MS, SRTCP_LONG_TRICKLE_MIN_MS, SRTCP_TRICKLE_MAX_MS,
     SRTCP_TRICKLE_MIN_MS, SRTP_HANDOVER_MAGIC, SRTP_PATH_CHALLENGE_MAGIC, WORKER_ACTIVE_POLL_SECS,
     WORKER_IDLE_POLL_SECS, WORKER_MIN_FAST_WAIT_MS, WORKER_MIN_NORMAL_WAIT_MS,
@@ -196,7 +196,13 @@ impl ClientWorker {
                             continue;
                         }
                         sess.retries += 1;
-                        sess.next_retry_at = now + self.retry_dur;
+                        // Chromium libwebrtc StunRequest exponential backoff (250ms, 500ms, 1000ms, 2000ms... ±12% jitter)
+                        let base_ms = (self.retry_dur.as_millis() as u64).max(80);
+                        let exp_shift = sess.retries.saturating_sub(1).min(5);
+                        let exp_ms = base_ms.saturating_mul(1u64 << exp_shift).min(8_000);
+                        let low = (exp_ms * 88) / 100;
+                        let high = ((exp_ms * 112) / 100).max(low + 5);
+                        sess.next_retry_at = now + rand_duration_range_ms(low, high);
                         let _ = sess.upstream.send(&sess.cached_initial_stun);
                     } else {
                         let rem = sess.next_retry_at.saturating_duration_since(now);
@@ -609,10 +615,9 @@ impl ClientWorker {
                                 if now >= rto_at {
                                     if sess.ka_retries < sess.ka_max_retries {
                                         sess.ka_retries += 1;
-                                        // v0.7.1: sign Ready-state STUN keepalives with per-session
-                                        // DTLS-PFS `mi_key_mig` (NOT static `stun_mi_key`) and mint
-                                        // a fresh txid on retry so a SIGKILL-restarted server drops
-                                        // stale keepalives silently instead of looping forever.
+                                        // Match Chromium libwebrtc Connection::Ping() + v0.7 Ready anti-replay:
+                                        // mint a fresh txid signed with per-session DTLS-PFS `mi_key_mig` so the
+                                        // server enforces strict single-use `txid` (0B drop on in-path replay!).
                                         let ka_key =
                                             sess.mi_key_mig.as_ref().unwrap_or(&self.stun_mi_key);
                                         let (pkt, txid) = build_ice_stun_request_with_key(
@@ -623,6 +628,10 @@ impl ClientWorker {
                                             false,
                                         );
                                         let _ = sess.upstream.send(&pkt);
+                                        let slot_idx = (sess.ka_inflight_pos as usize) & 3;
+                                        sess.ka_inflight[slot_idx] =
+                                            (txid, Some(now), sess.ka_retries);
+                                        sess.ka_inflight_pos = sess.ka_inflight_pos.wrapping_add(1);
                                         sess.ka_txid = Some(txid);
                                         sess.ka_pkt = pkt;
                                         sess.ka_sent_at = Some(now);
@@ -666,6 +675,7 @@ impl ClientWorker {
                                             sess.ka_pkt.clear();
                                             sess.ka_retries = 0;
                                             sess.ka_rto_at = None;
+                                            sess.ka_inflight = [([0u8; 12], None, 0); 4];
                                             sess.state = HandshakeState::Closing(
                                                 now + Duration::from_secs(BLACKHOLE_DRAIN_SECS),
                                             );
@@ -697,6 +707,7 @@ impl ClientWorker {
                                             sess.ka_pkt.clear();
                                             sess.ka_retries = 0;
                                             sess.ka_rto_at = None;
+                                            sess.ka_inflight = [([0u8; 12], None, 0); 4];
                                             to_migrate.push(tok);
                                             continue;
                                         }
@@ -729,6 +740,7 @@ impl ClientWorker {
                                         sess.ka_pkt.clear();
                                         sess.ka_retries = 0;
                                         sess.ka_rto_at = None;
+                                        sess.ka_inflight = [([0u8; 12], None, 0); 4];
                                         sess.state = HandshakeState::Closing(
                                             now + Duration::from_secs(BLACKHOLE_DRAIN_SECS),
                                         );
@@ -753,6 +765,9 @@ impl ClientWorker {
                                 false,
                             );
                             let _ = sess.upstream.send(&pkt);
+                            sess.ka_inflight = [([0u8; 12], None, 0); 4];
+                            sess.ka_inflight[0] = (txid, Some(now), 0);
+                            sess.ka_inflight_pos = 1;
                             sess.ka_txid = Some(txid);
                             sess.ka_pkt = pkt;
                             sess.ka_retries = 0;
@@ -808,6 +823,35 @@ impl ClientWorker {
                         let rem = sess.next_srtcp_at.saturating_duration_since(now);
                         if rem < wait {
                             wait = rem.max(Duration::from_millis(WORKER_MIN_NORMAL_WAIT_MS));
+                        }
+                    }
+                    // Persistent Proxy/Trunk tunnels: emit ultra-low-rate (<1 kbps) PT=111 Opus DTX
+                    // muted comfort-noise frames during idle windows so long-lived sessions never
+                    // exhibit a 10-minute 0-SRTP coma (100% rolling-upgrade safe via empty 0xFFFA).
+                    if self.persistent_tunnel {
+                        if now >= sess.next_dtx_at {
+                            if now.saturating_duration_since(sess.last_data_active)
+                                >= Duration::from_millis(CLIENT_IDLE_DTX_MIN_MS)
+                            {
+                                if let Some(ref mut cipher) = sess.cipher {
+                                    let mut dtx_buf = [0u8; 160];
+                                    if let Some(wn) =
+                                        cipher.wrap_reverse_ctrl_into(&[], &mut dtx_buf)
+                                    {
+                                        let _ = sess.upstream.send(&dtx_buf[..wn]);
+                                    }
+                                }
+                            }
+                            sess.next_dtx_at = now
+                                + rand_duration_range_ms(
+                                    CLIENT_IDLE_DTX_MIN_MS,
+                                    CLIENT_IDLE_DTX_MAX_MS,
+                                );
+                        } else {
+                            let rem = sess.next_dtx_at.saturating_duration_since(now);
+                            if rem < wait {
+                                wait = rem.max(Duration::from_millis(WORKER_MIN_NORMAL_WAIT_MS));
+                            }
                         }
                     }
                 }
@@ -896,12 +940,21 @@ impl ClientWorker {
                 }
             }
             let bind_any = unspecified_addr_for(self.cfg.server_addr);
-            let new_up =
-                match make_udp_socket(bind_any, Some(self.cfg.server_addr), false, SOCK_BUF_8MIB) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
+            let new_up = match make_udp_socket(
+                bind_any,
+                Some(self.cfg.server_addr),
+                false,
+                SOCK_BUF_16MIB,
+            ) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
             let new_port = new_up.local_addr().map(|a| a.port()).unwrap_or(0);
+            let drain_tok = alloc_token_unused(&mut self.next_token_id, |t| {
+                self.sessions_by_token.contains_key(&t)
+                    || self.old_path_drains.contains_key(&t)
+                    || self.hunt_tok_to_id.contains_key(&t)
+            });
             if let Some(sess) = self.sessions_by_token.get_mut(&tok) {
                 let mut old_up = std::mem::replace(&mut sess.upstream, new_up);
                 let _ = self.poll.registry().deregister(&mut old_up);
@@ -929,7 +982,6 @@ impl ClientWorker {
                         }
                     }
                 }
-                let drain_tok = alloc_token(&mut self.next_token_id);
                 if self
                     .poll
                     .registry()
@@ -977,7 +1029,13 @@ impl ClientWorker {
             }
         }
 
+        let mbb_frozen = self
+            .freeze_proactive_mbb
+            .load(std::sync::atomic::Ordering::Acquire);
         for (prim_tok, client_addr) in to_spawn_standby {
+            if mbb_frozen {
+                continue;
+            }
             if !self.standby_by_client.contains_key(&client_addr) {
                 if self.cfg.lane_hunt.enabled {
                     let _ = self.start_lane_hunt(
@@ -1022,6 +1080,7 @@ impl ClientWorker {
         for (old_tok, client_addr, active_recently) in to_rotate {
             if self.token_by_client.get(&client_addr) == Some(&old_tok) {
                 self.token_by_client.remove(&client_addr);
+                self.bump_non_mbb_epoch();
             }
             self.pending_reconnects.remove(&client_addr);
             self.cancel_hunts_for_client(client_addr);
@@ -1145,6 +1204,7 @@ impl ClientWorker {
                 }
                 if self.token_by_client.get(&sess.client_addr) == Some(&tok) {
                     self.token_by_client.remove(&sess.client_addr);
+                    self.bump_non_mbb_epoch();
                     self.cancel_hunts_for_client(sess.client_addr);
                     // Primary closed -> cancel any orphan standby belonging to it!
                     cancel_standby_for_client(

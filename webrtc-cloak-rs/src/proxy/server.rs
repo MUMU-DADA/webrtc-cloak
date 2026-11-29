@@ -8,21 +8,24 @@
 
 use super::brutal::{BrutalConfig, BrutalRateHandle, MIN_BRUTAL_BYTES_PER_SEC};
 use super::proto::{
-    decode_udp_datagram, encode_udp_datagrams, AclConfig, CtrlHello, TargetAddr,
-    UdpFragReassembler, CTRL_HELLO_LEN, CTRL_HELLO_MAGIC, STREAM_CMD_TCP, STREAM_STATUS_ACL_DENIED,
-    STREAM_STATUS_CONNECT_FAILED, STREAM_STATUS_OK,
+    canonicalize_ip, canonicalize_socket_addr, decode_udp_datagram, encode_udp_datagrams,
+    AclConfig, CtrlHello, TargetAddr, UdpFragReassembler, CTRL_HELLO_LEN, CTRL_HELLO_MAGIC,
+    CTRL_RATE_UPDATE_MAGIC, STREAM_CMD_TCP, STREAM_STATUS_ACL_DENIED, STREAM_STATUS_CONNECT_FAILED,
+    STREAM_STATUS_OK,
 };
 use super::quic_crypto::{
-    build_endpoint_config, build_quic_server_config, build_transport_config,
-    compute_inner_quic_mtu, DEFAULT_QUIC_IDLE_TIMEOUT_SECS,
+    build_a2lite_quic_server_config, build_endpoint_config_with_seed, build_quic_server_config,
+    build_transport_config_with_windows, compute_inner_quic_mtu, compute_proxy_quic_windows,
+    A2LiteConfig, ProxyQuicWindows, DEFAULT_QUIC_IDLE_TIMEOUT_SECS,
 };
 use super::{log, make_udp_socket, proxy_tunnel_key, FineTimer, PROXY_QUIET, PROXY_TIMER_TOKEN};
 use crate::client::{ClientConfig, ClientWorker};
 #[cfg(unix)]
 use crate::constants::SHUTDOWN_PIPE_TOKEN;
 use crate::constants::{
-    outer_udp_hdr_len, worker_udp_write_buf_len, SharedPoll, LISTEN_TOKEN, MIO_EVENTS_CAP,
-    SOCK_BUF_4MIB, TELEMETRY_DEFAULT_INTERVAL_SECS, WAKE_TOKEN, WORKER_QUIET_STOP_POLL_MS,
+    enable_tcp_keepalive, is_transient_socket_err, outer_udp_hdr_len, worker_udp_write_buf_len,
+    SharedPoll, LISTEN_TOKEN, MIO_EVENTS_CAP, SOCK_BUF_4MIB, TELEMETRY_DEFAULT_INTERVAL_SECS,
+    WAKE_TOKEN, WORKER_QUIET_STOP_POLL_MS,
 };
 use crate::protocol::{
     build_dimpl_config_pool_for, detect_cpu_accel, is_shutdown_requested, rand_u32,
@@ -36,12 +39,14 @@ use mio::event::Event as MioEvent;
 use mio::net::{TcpStream, UdpSocket as MioUdpSocket};
 use mio::{Events, Interest, Poll, Token, Waker};
 use quinn_proto::{
-    Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, Event as QuicEvent, ReadError,
-    StreamEvent, StreamId, VarInt, WriteError,
+    Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointEvent, Event as QuicEvent,
+    FinishError, ReadError, StreamEvent, StreamId, VarInt, WriteError,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -55,20 +60,34 @@ const PROXY_DNS_WAKE_TOKEN: Token = Token(usize::MAX - 3);
 const STREAM_IO_BUDGET: usize = 256 * 1024;
 /// 单次 `drive()` 刷包总上限（对齐 quinn-proto 2ms Pacer 突发容量与 32 包 sendmmsg 批处理）。
 const MAX_QUIC_TRANSMITS_PER_CONN: usize = 128;
+/// `--proxy-high-bdp` 高 BDP 模式下的单次 `drive()` 刷包上限（对齐 quinn-proto MAX_BURST_SIZE=256）。
+const HIGH_BDP_MAX_QUIC_TRANSMITS_PER_CONN: usize = 256;
 /// 单次 `drive()` 内最多连续流水线化的整形视频帧轮次（严格逐帧排空短尾包后再喂下一帧，零帧间黏连）。
 const MAX_VIDEO_FRAME_ROUNDS_PER_PASS: usize = 16;
+/// `--proxy-high-bdp` 高 BDP 模式下的单次 `drive()` 最大视频帧轮次。
+const HIGH_BDP_MAX_VIDEO_FRAME_ROUNDS_PER_PASS: usize = 32;
 /// 远端 TCP 出站连接建立超时（秒）。
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 内层 QUIC 半开握手最大容忍时长（秒，弥补 `idle_timeout = 0` 下无握手超时的问题）。
+const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// 未完成握手的半开内层 QUIC 连接上限（防 Initial 泛洪堆积）。
+const MAX_HALF_OPEN_QUIC_CONNS: usize = 32;
 /// 出站 UDP 会话空闲回收时间（秒）。
 const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 异步 DNS 正向结果内存缓存时长（秒）。
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+/// 异步 DNS 失败负缓存时长（秒，防止死域名打穿解析线程）。
+const DNS_NEG_CACHE_TTL: Duration = Duration::from_secs(5);
 /// DNS 缓存容量上限。
 const DNS_CACHE_CAP: usize = 512;
+/// 异步 DNS 飞行等待者上限。
+const MAX_DNS_WAITERS: usize = 2048;
 /// 异步 DNS 解析工作线程数。
-const DNS_WORKERS: usize = 2;
+const DNS_WORKERS: usize = 4;
 /// 单服务端允许的最大并发出站 TCP/UDP 套接字总数上限。
 const MAX_OUTBOUND_SOCKS: usize = 4096;
+/// 出站 UDP 会话独立容量上限（满载时按 LRU 淘汰，确保绝不挤占 TCP 配额）。
+const MAX_UDP_OUTBOUNDS: usize = 1024;
 
 /// 内嵌类 Hy2 代理服务端配置（`webrtc-cloak proxy --server`）。
 #[derive(Clone)]
@@ -82,6 +101,8 @@ pub struct ProxyServerConfig {
     pub acl: AclConfig,
     /// 可选内层 QUIC MTU 覆盖（字节，`None` 默认收敛至 1200B 对齐 WebRTC/Hy2 伪装包长）。
     pub proxy_mtu: Option<u16>,
+    /// 启用高 BDP / 大内存吞吐优化（按带宽动态放大内层 QUIC 窗口 + 每流 64KiB 用户态预读缓冲；默认关闭以兼顾低内存路由器）。
+    pub high_bdp: bool,
 }
 
 /// 反向内嵌类 Hy2 代理出口端配置（`webrtc-cloak proxy --server --reverse`）。
@@ -96,6 +117,8 @@ pub struct ReverseProxyServerConfig {
     pub acl: AclConfig,
     /// 可选内层 QUIC MTU 覆盖（字节，`None` 默认收敛至 1200B 对齐 WebRTC/Hy2 伪装包长）。
     pub proxy_mtu: Option<u16>,
+    /// 启用高 BDP / 大内存吞吐优化（默认关闭）。
+    pub high_bdp: bool,
 }
 
 enum ServerOuter<'a> {
@@ -103,6 +126,9 @@ enum ServerOuter<'a> {
     Reverse {
         worker: &'a mut ClientWorker,
         tunnel_key: SocketAddr,
+    },
+    Trunk {
+        tx: &'a mut dyn FnMut(SocketAddr, &[u8], Instant),
     },
 }
 
@@ -116,22 +142,30 @@ impl ServerOuter<'_> {
             ServerOuter::Reverse { worker, tunnel_key } => {
                 worker.send_uplink_single(*tunnel_key, pkt, now);
             }
+            ServerOuter::Trunk { tx } => {
+                tx(flow_addr, pkt, now);
+            }
         }
     }
 }
 
 struct DnsJob {
-    req_id: u64,
     host: String,
     port: u16,
     ipv4_only: bool,
 }
 
 struct DnsResult {
-    req_id: u64,
     host: String,
     port: u16,
+    ipv4_only: bool,
     addr: Option<SocketAddr>,
+}
+
+enum DnsCacheLookup {
+    Miss,
+    Positive(SocketAddr),
+    Negative,
 }
 
 enum DnsWaiter {
@@ -148,9 +182,19 @@ enum DnsWaiter {
     },
 }
 
+impl DnsWaiter {
+    #[inline]
+    fn conn_handle(&self) -> ConnectionHandle {
+        match self {
+            Self::Tcp { conn_handle, .. } | Self::Udp { conn_handle, .. } => *conn_handle,
+        }
+    }
+}
+
 struct DnsResolverPool {
     job_tx: Option<mpsc::Sender<DnsJob>>,
     res_rx: mpsc::Receiver<DnsResult>,
+    stopped: Arc<AtomicBool>,
     handles: Vec<thread::JoinHandle<()>>,
 }
 
@@ -159,13 +203,18 @@ impl DnsResolverPool {
         let (job_tx, job_rx) = mpsc::channel::<DnsJob>();
         let (res_tx, res_rx) = mpsc::channel::<DnsResult>();
         let shared_rx = Arc::new(Mutex::new(job_rx));
+        let stopped = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::with_capacity(DNS_WORKERS);
 
         for _ in 0..DNS_WORKERS {
             let rx = Arc::clone(&shared_rx);
             let tx = res_tx.clone();
             let wk = Arc::clone(&waker);
+            let stop_flag = Arc::clone(&stopped);
             handles.push(thread::spawn(move || loop {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
                 let job = {
                     let Ok(guard) = rx.lock() else { break };
                     match guard.recv() {
@@ -173,12 +222,18 @@ impl DnsResolverPool {
                         Err(_) => break,
                     }
                 };
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
                 let resolved = resolve_host_sync(&job.host, job.port, job.ipv4_only);
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
                 if tx
                     .send(DnsResult {
-                        req_id: job.req_id,
                         host: job.host,
                         port: job.port,
+                        ipv4_only: job.ipv4_only,
                         addr: resolved,
                     })
                     .is_err()
@@ -192,6 +247,7 @@ impl DnsResolverPool {
         Self {
             job_tx: Some(job_tx),
             res_rx,
+            stopped,
             handles,
         }
     }
@@ -200,16 +256,23 @@ impl DnsResolverPool {
         self.job_tx.as_ref().is_some_and(|tx| tx.send(job).is_ok())
     }
 
+    /// 非阻塞通知工作线程退出并后台分离（防止阻塞在慢 `getaddrinfo` 上的线程卡死热重载/关停主循环）。
     fn shutdown(&mut self) {
+        self.stopped.store(true, Ordering::Release);
         self.job_tx.take();
-        for h in self.handles.drain(..) {
-            let _ = h.join();
-        }
+        self.handles.clear();
+    }
+}
+
+impl Drop for DnsResolverPool {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
 fn resolve_host_sync(host: &str, port: u16, ipv4_only: bool) -> Option<SocketAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
+        let ip = canonicalize_ip(ip);
         if ipv4_only && !ip.is_ipv4() {
             return None;
         }
@@ -218,6 +281,7 @@ fn resolve_host_sync(host: &str, port: u16, ipv4_only: bool) -> Option<SocketAdd
     let addrs = (host, port).to_socket_addrs().ok()?;
     let mut fallback_v6: Option<SocketAddr> = None;
     for a in addrs {
+        let a = canonicalize_socket_addr(a);
         if a.is_ipv4() {
             return Some(a);
         }
@@ -228,11 +292,24 @@ fn resolve_host_sync(host: &str, port: u16, ipv4_only: bool) -> Option<SocketAdd
     fallback_v6
 }
 
+fn derive_standalone_server_seed(role: &[u8], psk: &[u8], addr: SocketAddr) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"cloak-standalone-proxy-seed-v1:");
+    h.update(role);
+    h.update(b":");
+    h.update(psk);
+    h.update(b":");
+    h.update(addr.to_string().as_bytes());
+    h.finalize().into()
+}
+
 struct ServerQuicConn {
     handle: ConnectionHandle,
     flow_addr: SocketAddr,
     conn: Connection,
     rate_handle: Arc<BrutalRateHandle>,
+    established: bool,
+    created_at: Instant,
     /// True once the previous video-frame-shaped TCP->QUIC write burst has drained its tail packet.
     burst_drained: bool,
     /// Estimated stream payload bytes still pending transmission in the current shaped burst.
@@ -249,6 +326,7 @@ struct HeaderStreamBuf {
     rx: Vec<u8>,
     quic_eof: bool,
     is_ctrl: Option<bool>,
+    created_at: Instant,
 }
 
 enum OutboundTcpState {
@@ -260,6 +338,9 @@ enum OutboundTcpState {
     Relaying {
         pending_to_quic: Vec<u8>,
         q_pos: usize,
+        /// 仅在 `--proxy-high-bdp` 下启用：一次 64KiB `read()` 后留存未消费字节，用户态按原视频帧边界切分，减少 ~85% TCP read() 系统调用。
+        tcp_rx_cache: Vec<u8>,
+        tcp_rx_pos: usize,
         pending_to_tcp: Vec<u8>,
         t_pos: usize,
         tcp_eof: bool,
@@ -291,6 +372,8 @@ pub(crate) struct ProxyServerEngine {
     max_up_bps: u64,
     max_down_bps: u64,
     inner_mtu: u16,
+    high_bdp: bool,
+    quic_windows: ProxyQuicWindows,
     conns: HashMap<ConnectionHandle, ServerQuicConn>,
     next_dyn_tok: usize,
     tcp_outbounds: HashMap<Token, ServerTcpOutbound>,
@@ -298,10 +381,11 @@ pub(crate) struct ProxyServerEngine {
     udp_outbounds: HashMap<Token, ServerUdpOutbound>,
     tok_by_udp_sess: HashMap<(ConnectionHandle, u32, bool), Token>,
     dns_pool: DnsResolverPool,
-    next_dns_req_id: u64,
-    dns_waiters: HashMap<u64, DnsWaiter>,
-    dns_cache: HashMap<(String, u16), (SocketAddr, Instant)>,
+    dns_inflight: HashMap<(String, u16, bool), Vec<DnsWaiter>>,
+    dns_waiter_count: usize,
+    dns_cache: HashMap<(String, u16, bool), (Option<SocketAddr>, Instant)>,
     rx_queue: VecDeque<(SocketAddr, Vec<u8>)>,
+    pending_close_tx: VecDeque<(SocketAddr, Vec<u8>)>,
     deferred_tcp_reads: VecDeque<Token>,
     deferred_quic_reads: VecDeque<(ConnectionHandle, StreamId)>,
     more_tx_pending: bool,
@@ -321,16 +405,21 @@ impl ProxyServerEngine {
         dns_waker: Arc<Waker>,
         cfg: &ProxyServerConfig,
     ) -> std::io::Result<Self> {
+        let seed =
+            derive_standalone_server_seed(b"proxy-server", &cfg.server.psk, cfg.server.listen_addr);
         Self::new_common(
             poll,
             dns_waker,
             cfg.server.listen_addr,
             cfg.server.wan_mtu,
             cfg.proxy_mtu,
+            cfg.high_bdp,
             cfg.server.udp_batch,
             cfg.max_up_bps,
             cfg.max_down_bps,
             cfg.acl.clone(),
+            None,
+            Some(&seed),
         )
     }
 
@@ -339,16 +428,82 @@ impl ProxyServerEngine {
         dns_waker: Arc<Waker>,
         cfg: &ReverseProxyServerConfig,
     ) -> std::io::Result<Self> {
+        let seed = derive_standalone_server_seed(
+            b"proxy-rev-server",
+            &cfg.client.psk,
+            cfg.client.server_addr,
+        );
         Self::new_common(
             poll,
             dns_waker,
             cfg.client.server_addr,
             cfg.client.wan_mtu,
             cfg.proxy_mtu,
+            cfg.high_bdp,
             cfg.client.udp_batch,
             cfg.max_up_bps,
             cfg.max_down_bps,
             cfg.acl.clone(),
+            None,
+            Some(&seed),
+        )
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn new_for_trunk(
+        poll: SharedPoll,
+        dns_waker: Arc<Waker>,
+        outer_addr: SocketAddr,
+        wan_mtu: usize,
+        proxy_mtu: Option<u16>,
+        high_bdp: bool,
+        max_up_bps: u64,
+        max_down_bps: u64,
+        acl: AclConfig,
+        a2lite: Option<A2LiteConfig>,
+    ) -> std::io::Result<Self> {
+        Self::new_for_trunk_with_seed(
+            poll,
+            dns_waker,
+            outer_addr,
+            wan_mtu,
+            proxy_mtu,
+            high_bdp,
+            max_up_bps,
+            max_down_bps,
+            acl,
+            a2lite,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_for_trunk_with_seed(
+        poll: SharedPoll,
+        dns_waker: Arc<Waker>,
+        outer_addr: SocketAddr,
+        wan_mtu: usize,
+        proxy_mtu: Option<u16>,
+        high_bdp: bool,
+        max_up_bps: u64,
+        max_down_bps: u64,
+        acl: AclConfig,
+        a2lite: Option<A2LiteConfig>,
+        server_seed: Option<&[u8]>,
+    ) -> std::io::Result<Self> {
+        Self::new_common(
+            poll,
+            dns_waker,
+            outer_addr,
+            wan_mtu,
+            proxy_mtu,
+            high_bdp,
+            0,
+            max_up_bps,
+            max_down_bps,
+            acl,
+            a2lite,
+            server_seed,
         )
     }
 
@@ -359,22 +514,30 @@ impl ProxyServerEngine {
         outer_addr: SocketAddr,
         wan_mtu: usize,
         proxy_mtu: Option<u16>,
+        high_bdp: bool,
         udp_batch: usize,
         max_up_bps: u64,
         max_down_bps: u64,
         acl: AclConfig,
+        a2lite: Option<A2LiteConfig>,
+        server_seed: Option<&[u8]>,
     ) -> std::io::Result<Self> {
         let outer_hdr = outer_udp_hdr_len(outer_addr);
         let inner_mtu = compute_inner_quic_mtu(wan_mtu, outer_hdr, proxy_mtu);
-        let ep_cfg = build_endpoint_config(inner_mtu);
-        let brutal_cfg = Arc::new(BrutalConfig::new(max_down_bps / 8));
-        let transport = build_transport_config(
+        let ep_cfg = build_endpoint_config_with_seed(inner_mtu, a2lite.as_ref(), server_seed);
+        let brutal_cfg = Arc::new(BrutalConfig::new(max_down_bps / 8).with_high_bdp(high_bdp));
+        let quic_windows = compute_proxy_quic_windows(high_bdp, max_up_bps.max(max_down_bps));
+        let transport = build_transport_config_with_windows(
             inner_mtu,
             Arc::clone(&brutal_cfg),
             DEFAULT_QUIC_IDLE_TIMEOUT_SECS,
             None,
+            quic_windows,
         );
-        let server_cfg = build_quic_server_config(transport);
+        let server_cfg = match a2lite {
+            Some(a2) => build_a2lite_quic_server_config(transport, a2),
+            None => build_quic_server_config(transport),
+        };
         let endpoint = Endpoint::new(Arc::new(ep_cfg), Some(server_cfg), true, None);
 
         let wbuf_len = worker_udp_write_buf_len(wan_mtu);
@@ -389,6 +552,8 @@ impl ProxyServerEngine {
             max_up_bps,
             max_down_bps,
             inner_mtu,
+            high_bdp,
+            quic_windows,
             conns: HashMap::with_capacity(8),
             next_dyn_tok: 0,
             tcp_outbounds: HashMap::with_capacity(64),
@@ -396,10 +561,11 @@ impl ProxyServerEngine {
             udp_outbounds: HashMap::with_capacity(32),
             tok_by_udp_sess: HashMap::with_capacity(32),
             dns_pool: DnsResolverPool::start(dns_waker),
-            next_dns_req_id: 1,
-            dns_waiters: HashMap::with_capacity(32),
+            dns_inflight: HashMap::with_capacity(32),
+            dns_waiter_count: 0,
             dns_cache: HashMap::with_capacity(64),
             rx_queue: VecDeque::with_capacity(64),
+            pending_close_tx: VecDeque::with_capacity(8),
             deferred_tcp_reads: VecDeque::with_capacity(32),
             deferred_quic_reads: VecDeque::with_capacity(32),
             more_tx_pending: false,
@@ -436,7 +602,7 @@ impl ProxyServerEngine {
         }
     }
 
-    fn on_outer_flow_closed(&mut self, flow_addr: SocketAddr) {
+    pub(crate) fn on_outer_flow_closed(&mut self, flow_addr: SocketAddr) {
         let dead_handles: Vec<ConnectionHandle> = self
             .conns
             .iter()
@@ -448,12 +614,47 @@ impl ProxyServerEngine {
         }
     }
 
+    fn remove_all_quic_conns(&mut self, reason: &str) {
+        let dead_handles: Vec<ConnectionHandle> = self.conns.keys().copied().collect();
+        for ch in dead_handles {
+            self.remove_quic_conn(ch, reason);
+        }
+    }
+
     fn remove_quic_conn(&mut self, ch: ConnectionHandle, reason: &str) {
-        if self.conns.remove(&ch).is_some() {
+        if let Some(mut q) = self.conns.remove(&ch) {
+            let now = Instant::now();
+            if !q.conn.is_closed() {
+                q.conn
+                    .close(now, VarInt::from_u32(0), Bytes::from_static(b"closed"));
+            }
+            if reason != "outer_flow_closed" && reason != "shutdown" {
+                self.tx_scratch.clear();
+                if let Some(t) = q.conn.poll_transmit(now, 1, &mut self.tx_scratch) {
+                    if t.size > 0 && self.pending_close_tx.len() < 64 {
+                        self.pending_close_tx
+                            .push_back((q.flow_addr, self.tx_scratch[..t.size].to_vec()));
+                    }
+                }
+            }
+            while let Some(ep_ev) = q.conn.poll_endpoint_events() {
+                let _ = self.endpoint.handle_event(ch, ep_ev);
+            }
+            if !q.conn.is_drained() {
+                let _ = self.endpoint.handle_event(ch, EndpointEvent::drained());
+            }
             log(
                 "proxy-server",
                 &format!("inner QUIC conn closed ({})", reason),
             );
+        }
+        // 清理该连接名下的所有飞行 DNS 等待者（避免孤儿等待占用内存或拖慢回调）
+        for waiters in self.dns_inflight.values_mut() {
+            let before = waiters.len();
+            waiters.retain(|w| w.conn_handle() != ch);
+            self.dns_waiter_count = self
+                .dns_waiter_count
+                .saturating_sub(before.saturating_sub(waiters.len()));
         }
         let dead_tcp: Vec<Token> = self
             .tcp_outbounds
@@ -506,6 +707,13 @@ impl ProxyServerEngine {
         }
     }
 
+    #[inline]
+    fn finish_or_reset_send(conn: &mut Connection, stream_id: StreamId) {
+        if let Err(FinishError::Stopped(code)) = conn.send_stream(stream_id).finish() {
+            let _ = conn.send_stream(stream_id).reset(code);
+        }
+    }
+
     fn send_stream_status_and_close(
         &mut self,
         ch: ConnectionHandle,
@@ -513,8 +721,11 @@ impl ProxyServerEngine {
         status: u8,
     ) {
         if let Some(q) = self.conns.get_mut(&ch) {
-            let _ = q.conn.send_stream(stream_id).write(&[status]);
-            let _ = q.conn.send_stream(stream_id).finish();
+            let wrote = matches!(q.conn.send_stream(stream_id).write(&[status]), Ok(1));
+            let finished = wrote && q.conn.send_stream(stream_id).finish().is_ok();
+            if !finished {
+                let _ = q.conn.send_stream(stream_id).reset(VarInt::from_u32(0));
+            }
             let _ = q.conn.recv_stream(stream_id).stop(VarInt::from_u32(0));
         }
     }
@@ -528,6 +739,7 @@ impl ProxyServerEngine {
         quic_eof: bool,
         now: Instant,
     ) {
+        let addr = canonicalize_socket_addr(addr);
         if self.acl.outbound_ipv4_only && !addr.is_ipv4() {
             self.total_acl_denied += 1;
             self.send_stream_status_and_close(ch, stream_id, STREAM_STATUS_ACL_DENIED);
@@ -549,6 +761,7 @@ impl ProxyServerEngine {
                 return;
             }
         };
+        enable_tcp_keepalive(&stream);
         let tok = self.alloc_dyn_token();
         let interest = Interest::READABLE | Interest::WRITABLE;
         if self
@@ -583,6 +796,7 @@ impl ProxyServerEngine {
             WaitMore,
             Drop,
             CtrlHello(CtrlHello),
+            CtrlRateUpdate(CtrlHello),
             TcpTarget {
                 target: TargetAddr,
                 early_data: Vec<u8>,
@@ -590,6 +804,7 @@ impl ProxyServerEngine {
             },
         }
         let mut parsed = Parsed::WaitMore;
+        let is_uni = sid.dir() == Dir::Uni;
 
         if let Some(q) = self.conns.get_mut(&ch) {
             let entry = q
@@ -599,6 +814,7 @@ impl ProxyServerEngine {
                     rx: Vec::with_capacity(64),
                     quic_eof: false,
                     is_ctrl: None,
+                    created_at: now,
                 });
             if let Ok(mut chunks) = q.conn.recv_stream(sid).read(true) {
                 loop {
@@ -621,6 +837,8 @@ impl ProxyServerEngine {
                     }
                 }
                 let _ = chunks.finalize();
+            } else {
+                entry.quic_eof = true;
             }
 
             if !matches!(parsed, Parsed::Drop) && !entry.rx.is_empty() {
@@ -628,13 +846,25 @@ impl ProxyServerEngine {
                 if first == CTRL_HELLO_MAGIC[0] {
                     entry.is_ctrl = Some(true);
                     if entry.rx.len() >= CTRL_HELLO_LEN {
-                        if let Some(h) = CtrlHello::decode(&entry.rx) {
-                            parsed = Parsed::CtrlHello(h);
+                        if entry.rx[0..3] == CTRL_HELLO_MAGIC && !is_uni {
+                            if let Some(h) = CtrlHello::decode(&entry.rx) {
+                                parsed = Parsed::CtrlHello(h);
+                            } else {
+                                parsed = Parsed::Drop;
+                            }
+                        } else if entry.rx[0..3] == CTRL_RATE_UPDATE_MAGIC {
+                            if let Some(h) = CtrlHello::decode_rate_update(&entry.rx) {
+                                parsed = Parsed::CtrlRateUpdate(h);
+                            } else {
+                                parsed = Parsed::Drop;
+                            }
                         } else {
                             parsed = Parsed::Drop;
                         }
+                    } else if entry.quic_eof {
+                        parsed = Parsed::Drop;
                     }
-                } else if first == STREAM_CMD_TCP {
+                } else if first == STREAM_CMD_TCP && !is_uni {
                     entry.is_ctrl = Some(false);
                     match TargetAddr::decode(&entry.rx[1..]) {
                         Ok(Some((target, alen))) => {
@@ -666,7 +896,9 @@ impl ProxyServerEngine {
             Parsed::Drop => {
                 if let Some(q) = self.conns.get_mut(&ch) {
                     q.header_streams.remove(&sid);
-                    let _ = q.conn.send_stream(sid).reset(VarInt::from_u32(1));
+                    if !is_uni {
+                        let _ = q.conn.send_stream(sid).reset(VarInt::from_u32(1));
+                    }
                     let _ = q.conn.recv_stream(sid).stop(VarInt::from_u32(1));
                 }
             }
@@ -682,8 +914,12 @@ impl ProxyServerEngine {
                         down_bps: granted_down,
                     }
                     .encode();
-                    let _ = q.conn.send_stream(sid).write(&reply);
-                    let _ = q.conn.send_stream(sid).finish();
+                    let wrote =
+                        matches!(q.conn.send_stream(sid).write(&reply), Ok(n) if n == reply.len());
+                    if !wrote || q.conn.send_stream(sid).finish().is_err() {
+                        let _ = q.conn.send_stream(sid).reset(VarInt::from_u32(0));
+                    }
+                    let _ = q.conn.recv_stream(sid).stop(VarInt::from_u32(0));
                     log(
                         "proxy-server",
                         &format!(
@@ -694,6 +930,30 @@ impl ProxyServerEngine {
                             self.inner_mtu
                         ),
                     );
+                }
+            }
+            Parsed::CtrlRateUpdate(req) => {
+                if let Some(q) = self.conns.get_mut(&ch) {
+                    q.header_streams.remove(&sid);
+                    let granted_up = req.up_bps.min(self.max_up_bps).max(512_000);
+                    let granted_down = req.down_bps.min(self.max_down_bps).max(512_000);
+                    let down_bytes = (granted_down / 8).max(MIN_BRUTAL_BYTES_PER_SEC);
+                    q.rate_handle.store(down_bytes);
+                    if !is_uni {
+                        let reply = CtrlHello {
+                            up_bps: granted_up,
+                            down_bps: granted_down,
+                        }
+                        .encode_rate_update();
+                        let wrote = matches!(
+                            q.conn.send_stream(sid).write(&reply),
+                            Ok(n) if n == reply.len()
+                        );
+                        if !wrote || q.conn.send_stream(sid).finish().is_err() {
+                            let _ = q.conn.send_stream(sid).reset(VarInt::from_u32(0));
+                        }
+                    }
+                    let _ = q.conn.recv_stream(sid).stop(VarInt::from_u32(0));
                 }
             }
             Parsed::TcpTarget {
@@ -726,33 +986,33 @@ impl ProxyServerEngine {
                         );
                     }
                     TargetAddr::Domain(host, port) => {
-                        if let Some(cached) = self.lookup_dns_cache(&host, port, now) {
-                            self.initiate_tcp_connect(ch, sid, cached, early_data, quic_eof, now);
-                        } else {
-                            let req_id = self.next_dns_req_id;
-                            self.next_dns_req_id = self.next_dns_req_id.wrapping_add(1).max(1);
-                            let job = DnsJob {
-                                req_id,
-                                host,
-                                port,
-                                ipv4_only: self.acl.outbound_ipv4_only,
-                            };
-                            if self.dns_pool.submit(job) {
-                                self.dns_waiters.insert(
-                                    req_id,
-                                    DnsWaiter::Tcp {
-                                        conn_handle: ch,
-                                        stream_id: sid,
-                                        early_data,
-                                        quic_eof,
-                                    },
+                        match self.lookup_dns_cache(&host, port, now) {
+                            DnsCacheLookup::Positive(cached) => {
+                                self.initiate_tcp_connect(
+                                    ch, sid, cached, early_data, quic_eof, now,
                                 );
-                            } else {
+                            }
+                            DnsCacheLookup::Negative => {
                                 self.send_stream_status_and_close(
                                     ch,
                                     sid,
                                     STREAM_STATUS_CONNECT_FAILED,
                                 );
+                            }
+                            DnsCacheLookup::Miss => {
+                                let waiter = DnsWaiter::Tcp {
+                                    conn_handle: ch,
+                                    stream_id: sid,
+                                    early_data,
+                                    quic_eof,
+                                };
+                                if !self.enqueue_dns_waiter(host, port, waiter) {
+                                    self.send_stream_status_and_close(
+                                        ch,
+                                        sid,
+                                        STREAM_STATUS_CONNECT_FAILED,
+                                    );
+                                }
                             }
                         }
                     }
@@ -761,26 +1021,110 @@ impl ProxyServerEngine {
         }
     }
 
-    fn lookup_dns_cache(&mut self, host: &str, port: u16, now: Instant) -> Option<SocketAddr> {
-        let key = (host.to_string(), port);
-        if let Some(&(addr, ts)) = self.dns_cache.get(&key) {
-            if now.saturating_duration_since(ts) <= DNS_CACHE_TTL {
-                return Some(addr);
+    fn enqueue_dns_waiter(&mut self, host: String, port: u16, waiter: DnsWaiter) -> bool {
+        if self.dns_waiter_count >= MAX_DNS_WAITERS {
+            return false;
+        }
+        let ipv4_only = self.acl.outbound_ipv4_only;
+        let key = (host.clone(), port, ipv4_only);
+        if let Some(existing) = self.dns_inflight.get_mut(&key) {
+            existing.push(waiter);
+            self.dns_waiter_count += 1;
+            return true;
+        }
+        let job = DnsJob {
+            host,
+            port,
+            ipv4_only,
+        };
+        if self.dns_pool.submit(job) {
+            self.dns_inflight.insert(key, vec![waiter]);
+            self.dns_waiter_count += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_tcp_dns_waiter(&mut self, ch: ConnectionHandle, sid: StreamId) -> bool {
+        let mut removed = false;
+        for waiters in self.dns_inflight.values_mut() {
+            let before = waiters.len();
+            waiters.retain(|w| {
+                !matches!(
+                    w,
+                    DnsWaiter::Tcp {
+                        conn_handle,
+                        stream_id,
+                        ..
+                    } if *conn_handle == ch && *stream_id == sid
+                )
+            });
+            let diff = before.saturating_sub(waiters.len());
+            if diff > 0 {
+                self.dns_waiter_count = self.dns_waiter_count.saturating_sub(diff);
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    fn has_tcp_dns_waiter(&self, ch: ConnectionHandle, sid: StreamId) -> bool {
+        self.dns_inflight.values().any(|waiters| {
+            waiters.iter().any(|w| {
+                matches!(
+                    w,
+                    DnsWaiter::Tcp {
+                        conn_handle,
+                        stream_id,
+                        ..
+                    } if *conn_handle == ch && *stream_id == sid
+                )
+            })
+        })
+    }
+
+    fn lookup_dns_cache(&mut self, host: &str, port: u16, now: Instant) -> DnsCacheLookup {
+        let key = (host.to_string(), port, self.acl.outbound_ipv4_only);
+        if let Some(&(addr_opt, ts)) = self.dns_cache.get(&key) {
+            let ttl = if addr_opt.is_some() {
+                DNS_CACHE_TTL
+            } else {
+                DNS_NEG_CACHE_TTL
+            };
+            if now.saturating_duration_since(ts) <= ttl {
+                return match addr_opt {
+                    Some(addr) => DnsCacheLookup::Positive(addr),
+                    None => DnsCacheLookup::Negative,
+                };
             }
             self.dns_cache.remove(&key);
         }
-        None
+        DnsCacheLookup::Miss
     }
 
-    fn store_dns_cache(&mut self, host: String, port: u16, addr: SocketAddr, now: Instant) {
+    fn store_dns_cache(
+        &mut self,
+        host: String,
+        port: u16,
+        ipv4_only: bool,
+        addr: Option<SocketAddr>,
+        now: Instant,
+    ) {
         if self.dns_cache.len() >= DNS_CACHE_CAP {
-            self.dns_cache
-                .retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= DNS_CACHE_TTL);
+            self.dns_cache.retain(|_, (a, ts)| {
+                let ttl = if a.is_some() {
+                    DNS_CACHE_TTL
+                } else {
+                    DNS_NEG_CACHE_TTL
+                };
+                now.saturating_duration_since(*ts) <= ttl
+            });
             if self.dns_cache.len() >= DNS_CACHE_CAP {
                 self.dns_cache.clear();
             }
         }
-        self.dns_cache.insert((host, port), (addr, now));
+        self.dns_cache.insert((host, port, ipv4_only), (addr, now));
     }
 
     fn drain_dns_results(&mut self, now: Instant) {
@@ -789,47 +1133,55 @@ impl ProxyServerEngine {
             results.push(res);
         }
         for res in results {
-            if let Some(addr) = res.addr {
-                self.store_dns_cache(res.host, res.port, addr, now);
-            }
-            let Some(waiter) = self.dns_waiters.remove(&res.req_id) else {
+            let key = (res.host.clone(), res.port, res.ipv4_only);
+            self.store_dns_cache(res.host, res.port, res.ipv4_only, res.addr, now);
+            let Some(waiters) = self.dns_inflight.remove(&key) else {
                 continue;
             };
-            match waiter {
-                DnsWaiter::Tcp {
-                    conn_handle,
-                    stream_id,
-                    early_data,
-                    quic_eof,
-                } => {
-                    if !self.conns.contains_key(&conn_handle) {
-                        continue;
+            self.dns_waiter_count = self.dns_waiter_count.saturating_sub(waiters.len());
+            for waiter in waiters {
+                match waiter {
+                    DnsWaiter::Tcp {
+                        conn_handle,
+                        stream_id,
+                        early_data,
+                        quic_eof,
+                    } => {
+                        if !self.conns.contains_key(&conn_handle) {
+                            continue;
+                        }
+                        if let Some(addr) = res.addr {
+                            self.initiate_tcp_connect(
+                                conn_handle,
+                                stream_id,
+                                addr,
+                                early_data,
+                                quic_eof,
+                                now,
+                            );
+                        } else {
+                            self.send_stream_status_and_close(
+                                conn_handle,
+                                stream_id,
+                                STREAM_STATUS_CONNECT_FAILED,
+                            );
+                        }
                     }
-                    if let Some(addr) = res.addr {
-                        self.initiate_tcp_connect(
-                            conn_handle,
-                            stream_id,
-                            addr,
-                            early_data,
-                            quic_eof,
-                            now,
-                        );
-                    } else {
-                        self.send_stream_status_and_close(
-                            conn_handle,
-                            stream_id,
-                            STREAM_STATUS_CONNECT_FAILED,
-                        );
-                    }
-                }
-                DnsWaiter::Udp {
-                    conn_handle,
-                    session_id,
-                    payload,
-                } => {
-                    if let Some(addr) = res.addr {
-                        if self.conns.contains_key(&conn_handle) {
-                            self.send_outbound_udp(conn_handle, session_id, addr, &payload, now);
+                    DnsWaiter::Udp {
+                        conn_handle,
+                        session_id,
+                        payload,
+                    } => {
+                        if let Some(addr) = res.addr {
+                            if self.conns.contains_key(&conn_handle) {
+                                self.send_outbound_udp(
+                                    conn_handle,
+                                    session_id,
+                                    addr,
+                                    &payload,
+                                    now,
+                                );
+                            }
                         }
                     }
                 }
@@ -892,6 +1244,8 @@ impl ProxyServerEngine {
                     out.state = OutboundTcpState::Relaying {
                         pending_to_quic: status_pending,
                         q_pos: 0,
+                        tcp_rx_cache: Vec::new(),
+                        tcp_rx_pos: 0,
                         pending_to_tcp: p_tcp,
                         t_pos: 0,
                         tcp_eof: false,
@@ -931,6 +1285,7 @@ impl ProxyServerEngine {
 
     fn handle_outbound_tcp_writable(&mut self, tok: Token) {
         let mut close_now = false;
+        let mut reset_quic = false;
         let mut drop_writable = false;
         let mut pump_next: Option<(ConnectionHandle, StreamId)> = None;
 
@@ -948,12 +1303,14 @@ impl ProxyServerEngine {
                     match out.stream.write(&pending_to_tcp[*t_pos..]) {
                         Ok(0) => {
                             close_now = true;
+                            reset_quic = true;
                             break;
                         }
                         Ok(n) => *t_pos += n,
                         Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                         Err(_) => {
                             close_now = true;
+                            reset_quic = true;
                             break;
                         }
                     }
@@ -975,7 +1332,7 @@ impl ProxyServerEngine {
         }
 
         if close_now {
-            self.close_tcp_outbound(tok, false);
+            self.close_tcp_outbound(tok, reset_quic);
             return;
         }
         if drop_writable {
@@ -996,6 +1353,8 @@ impl ProxyServerEngine {
             if let OutboundTcpState::Relaying {
                 pending_to_quic,
                 q_pos,
+                tcp_rx_cache,
+                tcp_rx_pos,
                 pending_to_tcp,
                 tcp_eof,
                 quic_eof,
@@ -1026,23 +1385,80 @@ impl ProxyServerEngine {
                 let mut total_written = 0usize;
                 let mut hit_would_block = false;
                 while budget > 0 {
-                    let cap = self.io_buf.len().min(budget);
+                    if self.high_bdp && *tcp_rx_pos < tcp_rx_cache.len() {
+                        let avail = tcp_rx_cache.len() - *tcp_rx_pos;
+                        let take = avail.min(budget);
+                        let end = *tcp_rx_pos + take;
+                        budget = budget.saturating_sub(take);
+                        let mut written = 0usize;
+                        let mut write_blocked = false;
+                        while written < take {
+                            match q
+                                .conn
+                                .send_stream(sid)
+                                .write(&tcp_rx_cache[*tcp_rx_pos + written..end])
+                            {
+                                Ok(0) | Err(WriteError::Blocked) => {
+                                    write_blocked = true;
+                                    break;
+                                }
+                                Ok(w) => {
+                                    written += w;
+                                    total_written = total_written.saturating_add(w);
+                                }
+                                Err(_) => {
+                                    close_now = true;
+                                    reset_quic = true;
+                                    write_blocked = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if close_now {
+                            hit_would_block = true;
+                            break;
+                        }
+                        if write_blocked {
+                            pending_to_quic
+                                .extend_from_slice(&tcp_rx_cache[*tcp_rx_pos + written..end]);
+                            *q_pos = 0;
+                            *tcp_rx_pos = end;
+                            if *tcp_rx_pos >= tcp_rx_cache.len() {
+                                tcp_rx_cache.clear();
+                                *tcp_rx_pos = 0;
+                            }
+                            hit_would_block = true;
+                            break;
+                        }
+                        *tcp_rx_pos = end;
+                        if *tcp_rx_pos >= tcp_rx_cache.len() {
+                            tcp_rx_cache.clear();
+                            *tcp_rx_pos = 0;
+                        }
+                        continue;
+                    }
+                    let cap = if self.high_bdp {
+                        self.io_buf.len()
+                    } else {
+                        self.io_buf.len().min(budget)
+                    };
                     match out.stream.read(&mut self.io_buf[..cap]) {
                         Ok(0) => {
                             *tcp_eof = true;
                             hit_would_block = true;
-                            let _ = q.conn.send_stream(sid).finish();
+                            Self::finish_or_reset_send(&mut q.conn, sid);
                             if *quic_eof && pending_to_tcp.is_empty() {
                                 close_now = true;
                             }
                             break;
                         }
                         Ok(n) => {
-                            budget = budget.saturating_sub(n);
+                            let take = n.min(budget);
+                            budget = budget.saturating_sub(take);
                             let mut written = 0usize;
                             let mut write_blocked = false;
-                            while written < n {
-                                match q.conn.send_stream(sid).write(&self.io_buf[written..n]) {
+                            while written < take {
+                                match q.conn.send_stream(sid).write(&self.io_buf[written..take]) {
                                     Ok(0) | Err(WriteError::Blocked) => {
                                         write_blocked = true;
                                         break;
@@ -1053,10 +1469,16 @@ impl ProxyServerEngine {
                                     }
                                     Err(_) => {
                                         close_now = true;
+                                        reset_quic = true;
                                         write_blocked = true;
                                         break;
                                     }
                                 }
+                            }
+                            if n > take {
+                                tcp_rx_cache.clear();
+                                tcp_rx_cache.extend_from_slice(&self.io_buf[take..n]);
+                                *tcp_rx_pos = 0;
                             }
                             if close_now {
                                 hit_would_block = true;
@@ -1065,7 +1487,7 @@ impl ProxyServerEngine {
                             if write_blocked {
                                 // 注意：必须一直循环 write 直到 quinn-proto 返回 Err(WriteError::Blocked)，
                                 // 否则流不会被加入 connection_blocked，后续不会再收到 StreamEvent::Writable。
-                                pending_to_quic.extend_from_slice(&self.io_buf[written..n]);
+                                pending_to_quic.extend_from_slice(&self.io_buf[written..take]);
                                 *q_pos = 0;
                                 hit_would_block = true;
                                 break;
@@ -1104,6 +1526,7 @@ impl ProxyServerEngine {
             return;
         };
         let mut close_now = false;
+        let mut reset_quic = false;
         let mut pump_read = false;
         if let (Some(out), Some(q)) = (self.tcp_outbounds.get_mut(&tok), self.conns.get_mut(&ch)) {
             if let OutboundTcpState::Relaying {
@@ -1121,6 +1544,7 @@ impl ProxyServerEngine {
                         Err(WriteError::Blocked) => break,
                         Err(_) => {
                             close_now = true;
+                            reset_quic = true;
                             break;
                         }
                     }
@@ -1129,7 +1553,7 @@ impl ProxyServerEngine {
                     pending_to_quic.clear();
                     *q_pos = 0;
                     if *tcp_eof {
-                        let _ = q.conn.send_stream(sid).finish();
+                        Self::finish_or_reset_send(&mut q.conn, sid);
                         if *quic_eof && pending_to_tcp.is_empty() {
                             close_now = true;
                         }
@@ -1140,8 +1564,8 @@ impl ProxyServerEngine {
             }
         }
         if close_now {
-            self.close_tcp_outbound(tok, false);
-        } else if pump_read {
+            self.close_tcp_outbound(tok, reset_quic);
+        } else if pump_read && !self.deferred_tcp_reads.contains(&tok) {
             // 排入延迟读队列，让同批次其他流先公平刷出 pending_to_quic 后再轮询续读
             self.deferred_tcp_reads.push_back(tok);
         }
@@ -1152,6 +1576,7 @@ impl ProxyServerEngine {
             return;
         };
         let mut close_now = false;
+        let mut reset_quic = false;
         let mut need_writable = false;
         let mut hit_quic_blocked = true;
 
@@ -1177,11 +1602,14 @@ impl ProxyServerEngine {
                                     Err(ReadError::Blocked) => break,
                                     Err(ReadError::Reset(_)) => {
                                         close_now = true;
+                                        reset_quic = true;
                                         break;
                                     }
                                 }
                             }
                             let _ = chunks.finalize();
+                        } else {
+                            *quic_eof = true;
                         }
                     }
                 }
@@ -1209,6 +1637,7 @@ impl ProxyServerEngine {
                                         match out.stream.write(&data[written..]) {
                                             Ok(0) => {
                                                 close_now = true;
+                                                reset_quic = true;
                                                 hit_quic_blocked = true;
                                                 break;
                                             }
@@ -1216,6 +1645,7 @@ impl ProxyServerEngine {
                                             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                                             Err(_) => {
                                                 close_now = true;
+                                                reset_quic = true;
                                                 hit_quic_blocked = true;
                                                 break;
                                             }
@@ -1249,6 +1679,7 @@ impl ProxyServerEngine {
                                 }
                                 Err(ReadError::Reset(_)) => {
                                     close_now = true;
+                                    reset_quic = true;
                                     hit_quic_blocked = true;
                                     break;
                                 }
@@ -1256,19 +1687,26 @@ impl ProxyServerEngine {
                         }
                         let _ = chunks.finalize();
                     } else {
+                        *quic_eof = true;
                         hit_quic_blocked = true;
+                        if pending_to_tcp.is_empty() {
+                            let _ = out.stream.shutdown(Shutdown::Write);
+                            if *tcp_eof && pending_to_quic.is_empty() {
+                                close_now = true;
+                            }
+                        }
                     }
                 }
             }
         }
 
         if close_now {
-            self.close_tcp_outbound(tok, false);
+            self.close_tcp_outbound(tok, reset_quic);
         } else {
             if need_writable {
                 self.update_tcp_interest(tok, Interest::READABLE | Interest::WRITABLE);
             }
-            if !hit_quic_blocked {
+            if !hit_quic_blocked && !self.deferred_quic_reads.contains(&(ch, sid)) {
                 self.deferred_quic_reads.push_back((ch, sid));
             }
         }
@@ -1282,6 +1720,7 @@ impl ProxyServerEngine {
         payload: &[u8],
         now: Instant,
     ) {
+        let dst = canonicalize_socket_addr(dst);
         if self.acl.outbound_ipv4_only && !dst.is_ipv4() {
             self.total_acl_denied += 1;
             return;
@@ -1300,6 +1739,16 @@ impl ProxyServerEngine {
                 }
             }
             return;
+        }
+        if self.udp_outbounds.len() >= MAX_UDP_OUTBOUNDS {
+            if let Some(oldest_tok) = self
+                .udp_outbounds
+                .iter()
+                .min_by_key(|(_, u)| u.last_active)
+                .map(|(&t, _)| t)
+            {
+                self.close_udp_outbound(oldest_tok);
+            }
         }
         if self.tcp_outbounds.len() + self.udp_outbounds.len() >= MAX_OUTBOUND_SOCKS {
             return;
@@ -1369,30 +1818,23 @@ impl ProxyServerEngine {
                         now,
                     );
                 }
-                TargetAddr::Domain(host, port) => {
-                    if let Some(cached) = self.lookup_dns_cache(&host, port, now) {
+                TargetAddr::Domain(host, port) => match self.lookup_dns_cache(&host, port, now) {
+                    DnsCacheLookup::Positive(cached) => {
                         self.send_outbound_udp(ch, sid, cached, &payload, now);
-                    } else {
-                        let req_id = self.next_dns_req_id;
-                        self.next_dns_req_id = self.next_dns_req_id.wrapping_add(1).max(1);
-                        let job = DnsJob {
-                            req_id,
+                    }
+                    DnsCacheLookup::Negative => {}
+                    DnsCacheLookup::Miss => {
+                        let _ = self.enqueue_dns_waiter(
                             host,
                             port,
-                            ipv4_only: self.acl.outbound_ipv4_only,
-                        };
-                        if self.dns_pool.submit(job) {
-                            self.dns_waiters.insert(
-                                req_id,
-                                DnsWaiter::Udp {
-                                    conn_handle: ch,
-                                    session_id: sid,
-                                    payload,
-                                },
-                            );
-                        }
+                            DnsWaiter::Udp {
+                                conn_handle: ch,
+                                session_id: sid,
+                                payload,
+                            },
+                        );
                     }
-                }
+                },
             }
         }
     }
@@ -1401,10 +1843,15 @@ impl ProxyServerEngine {
         let mut pkts: Vec<(ConnectionHandle, u32, SocketAddr, Vec<u8>)> = Vec::new();
         if let Some(u) = self.udp_outbounds.get_mut(&tok) {
             u.last_active = now;
-            loop {
+            let mut transient_errs = 0usize;
+            while pkts.len() < 256 {
                 let (n, src) = match u.sock.recv_from(&mut self.udp_buf) {
                     Ok(v) => v,
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if is_transient_socket_err(&e) && transient_errs < 64 => {
+                        transient_errs += 1;
+                        continue;
+                    }
                     Err(_) => break,
                 };
                 pkts.push((u.conn_handle, u.session_id, src, self.udp_buf[..n].to_vec()));
@@ -1436,6 +1883,10 @@ impl ProxyServerEngine {
     }
 
     fn drive(&mut self, outer: &mut ServerOuter<'_>, now: Instant) -> Duration {
+        while let Some((fa, pkt)) = self.pending_close_tx.pop_front() {
+            outer.deliver_single(fa, &pkt, now);
+        }
+
         // 1) 处理已完成的异步 DNS 解析
         self.drain_dns_results(now);
 
@@ -1455,22 +1906,19 @@ impl ProxyServerEngine {
                     resp_buf.clear();
                     match self.endpoint.accept(incoming, now, &mut resp_buf, None) {
                         Ok((handle, conn)) => {
-                            // R3-P2-2: In reverse proxy mode, a single entry peer owns `flow_addr`;
-                            // if the entry restarted via SIGKILL and opened a fresh inner QUIC
-                            // connection, immediately reap any orphaned ServerQuicConn & backend FDs
-                            // (lossless outer MBB never fires `NewConnection`).
-                            if matches!(outer, ServerOuter::Reverse { .. }) {
-                                let stale: Vec<ConnectionHandle> = self
+                            // 仅限制未完成握手的半开连接数量：旧的活跃连接必须等新连接完成 1-RTT 认证
+                            // （`QuicEvent::Connected`）后才允许顶替，严禁被未认证/迟到 Initial 重传包误杀！
+                            let half_open_count =
+                                self.conns.values().filter(|q| !q.established).count();
+                            if half_open_count >= MAX_HALF_OPEN_QUIC_CONNS {
+                                if let Some(oldest_half) = self
                                     .conns
                                     .iter()
-                                    .filter(|(&ch, q)| ch != handle && q.flow_addr == flow_addr)
-                                    .map(|(&ch, _)| ch)
-                                    .collect();
-                                for old_ch in stale {
-                                    self.remove_quic_conn(
-                                        old_ch,
-                                        "replaced by new reverse connection",
-                                    );
+                                    .filter(|(_, q)| !q.established)
+                                    .min_by_key(|(_, q)| q.created_at)
+                                    .map(|(&h, _)| h)
+                                {
+                                    self.remove_quic_conn(oldest_half, "half_open_evicted");
                                 }
                             }
                             let rate_handle = self.brutal_cfg.take_last_rate_handle();
@@ -1481,6 +1929,8 @@ impl ProxyServerEngine {
                                     flow_addr,
                                     conn,
                                     rate_handle,
+                                    established: false,
+                                    created_at: now,
                                     burst_drained: true,
                                     burst_bytes_rem: 0,
                                     burst_started_at: now,
@@ -1503,8 +1953,11 @@ impl ProxyServerEngine {
                 }
                 Some(DatagramEvent::ConnectionEvent(ch, cev)) => {
                     if let Some(q) = self.conns.get_mut(&ch) {
-                        q.flow_addr = flow_addr;
-                        q.conn.handle_event(cev);
+                        if q.flow_addr == flow_addr {
+                            q.conn.handle_event(cev);
+                        }
+                    } else {
+                        let _ = self.endpoint.handle_event(ch, EndpointEvent::drained());
                     }
                 }
                 Some(DatagramEvent::Response(_)) if !resp_buf.is_empty() => {
@@ -1538,13 +1991,46 @@ impl ProxyServerEngine {
 
             for ev in quic_events {
                 match ev {
+                    QuicEvent::Connected => {
+                        let mut conn_flow = None;
+                        if let Some(q) = self.conns.get_mut(&ch) {
+                            q.established = true;
+                            conn_flow = Some(q.flow_addr);
+                        }
+                        if let Some(q_flow) = conn_flow {
+                            if matches!(
+                                outer,
+                                ServerOuter::Reverse { .. } | ServerOuter::Trunk { .. }
+                            ) {
+                                let is_trunk = matches!(outer, ServerOuter::Trunk { .. });
+                                let stale: Vec<ConnectionHandle> = self
+                                    .conns
+                                    .iter()
+                                    .filter(|(&other_ch, other_q)| {
+                                        other_ch != ch && (is_trunk || other_q.flow_addr == q_flow)
+                                    })
+                                    .map(|(&other_ch, _)| other_ch)
+                                    .collect();
+                                for old_ch in stale {
+                                    self.remove_quic_conn(
+                                        old_ch,
+                                        if is_trunk {
+                                            "replaced by new trunk connection"
+                                        } else {
+                                            "replaced by new reverse connection"
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
                     QuicEvent::ConnectionLost { reason } => {
                         dead_conns.push((ch, format!("{:?}", reason)));
                     }
-                    QuicEvent::Stream(StreamEvent::Opened { dir: Dir::Bi }) => {
+                    QuicEvent::Stream(StreamEvent::Opened { dir }) => {
                         let mut opened = Vec::new();
                         if let Some(q) = self.conns.get_mut(&ch) {
-                            while let Some(sid) = q.conn.streams().accept(Dir::Bi) {
+                            while let Some(sid) = q.conn.streams().accept(dir) {
                                 opened.push(sid);
                             }
                         }
@@ -1555,6 +2041,22 @@ impl ProxyServerEngine {
                     QuicEvent::Stream(StreamEvent::Readable { id }) => {
                         if self.tok_by_stream.contains_key(&(ch, id)) {
                             self.pump_quic_to_outbound_tcp(ch, id);
+                        } else if self.has_tcp_dns_waiter(ch, id) {
+                            let peer_reset = self
+                                .conns
+                                .get_mut(&ch)
+                                .and_then(|q| {
+                                    q.conn.recv_stream(id).received_reset().ok().flatten()
+                                })
+                                .is_some();
+                            if peer_reset {
+                                self.remove_tcp_dns_waiter(ch, id);
+                                if let Some(q) = self.conns.get_mut(&ch) {
+                                    if id.dir() == Dir::Bi {
+                                        let _ = q.conn.send_stream(id).reset(VarInt::from_u32(0));
+                                    }
+                                }
+                            }
                         } else {
                             self.handle_stream_header_readable(ch, id, now);
                         }
@@ -1562,28 +2064,54 @@ impl ProxyServerEngine {
                     QuicEvent::Stream(StreamEvent::Writable { id }) => {
                         self.flush_quic_write_for_stream(ch, id);
                     }
-                    QuicEvent::Stream(StreamEvent::Stopped { id, .. }) => {
+                    QuicEvent::Stream(StreamEvent::Stopped { id, error_code }) => {
+                        // RFC 9000 §3.5 / quinn-proto: STOP_SENDING 必须立刻回发 RESET_STREAM，
+                        // 否则本端 send 与对端 recv 槽位都将永久驻留并耗尽 1024 双向流配额！
+                        if let Some(q) = self.conns.get_mut(&ch) {
+                            if id.dir() == Dir::Bi {
+                                let _ = q.conn.send_stream(id).reset(error_code);
+                            }
+                            if q.header_streams.remove(&id).is_some() {
+                                let _ = q.conn.recv_stream(id).stop(VarInt::from_u32(0));
+                            }
+                        }
+                        if self.remove_tcp_dns_waiter(ch, id) {
+                            if let Some(q) = self.conns.get_mut(&ch) {
+                                let _ = q.conn.recv_stream(id).stop(VarInt::from_u32(0));
+                            }
+                        }
                         if let Some(&tok) = self.tok_by_stream.get(&(ch, id)) {
                             let mut close_now = false;
+                            let mut abort_connecting = false;
                             if let Some(out) = self.tcp_outbounds.get_mut(&tok) {
-                                if let OutboundTcpState::Relaying {
-                                    pending_to_quic,
-                                    q_pos,
-                                    pending_to_tcp,
-                                    tcp_eof,
-                                    quic_eof,
-                                    ..
-                                } = &mut out.state
-                                {
-                                    pending_to_quic.clear();
-                                    *q_pos = 0;
-                                    *tcp_eof = true;
-                                    if *quic_eof && pending_to_tcp.is_empty() {
-                                        close_now = true;
+                                match &mut out.state {
+                                    OutboundTcpState::Connecting { .. } => {
+                                        abort_connecting = true;
+                                    }
+                                    OutboundTcpState::Relaying {
+                                        pending_to_quic,
+                                        q_pos,
+                                        tcp_rx_cache,
+                                        tcp_rx_pos,
+                                        pending_to_tcp,
+                                        tcp_eof,
+                                        quic_eof,
+                                        ..
+                                    } => {
+                                        pending_to_quic.clear();
+                                        *q_pos = 0;
+                                        tcp_rx_cache.clear();
+                                        *tcp_rx_pos = 0;
+                                        *tcp_eof = true;
+                                        if *quic_eof && pending_to_tcp.is_empty() {
+                                            close_now = true;
+                                        }
                                     }
                                 }
                             }
-                            if close_now {
+                            if abort_connecting {
+                                self.close_tcp_outbound(tok, true);
+                            } else if close_now {
                                 self.close_tcp_outbound(tok, false);
                             }
                         }
@@ -1598,6 +2126,9 @@ impl ProxyServerEngine {
 
         for (ch, reason) in dead_conns {
             self.remove_quic_conn(ch, &reason);
+        }
+        while let Some((fa, pkt)) = self.pending_close_tx.pop_front() {
+            outer.deliver_single(fa, &pkt, now);
         }
 
         // 3.5) 执行一轮延迟的 QUIC->TCP 边缘触发续传
@@ -1616,12 +2147,22 @@ impl ProxyServerEngine {
         let mut tx_batch = self.tx_batch.take();
         let mut batch_flow: Option<SocketAddr> = None;
         let mut total_emitted = 0usize;
-        for round in 0..MAX_VIDEO_FRAME_ROUNDS_PER_PASS {
+        let max_rounds = if self.high_bdp {
+            HIGH_BDP_MAX_VIDEO_FRAME_ROUNDS_PER_PASS
+        } else {
+            MAX_VIDEO_FRAME_ROUNDS_PER_PASS
+        };
+        let max_tx = if self.high_bdp {
+            HIGH_BDP_MAX_QUIC_TRANSMITS_PER_CONN
+        } else {
+            MAX_QUIC_TRANSMITS_PER_CONN
+        };
+        for round in 0..max_rounds {
             let pumped = self.pump_ready_deferred_tcp_reads();
             if round > 0 && !pumped {
                 break;
             }
-            let budget = MAX_QUIC_TRANSMITS_PER_CONN.saturating_sub(total_emitted);
+            let budget = max_tx.saturating_sub(total_emitted);
             if budget == 0 {
                 self.more_tx_pending = true;
                 break;
@@ -1724,6 +2265,9 @@ impl ProxyServerEngine {
                 } else {
                     batch.clear();
                 }
+            }
+            ServerOuter::Trunk { .. } => {
+                batch.clear();
             }
         }
     }
@@ -1938,11 +2482,107 @@ impl ProxyServerEngine {
                     }
                 }
             }
+            ServerOuter::Trunk { tx } => {
+                for ch in handles {
+                    let Some(q) = self.conns.get_mut(&ch) else {
+                        continue;
+                    };
+                    let flow_addr = q.flow_addr;
+                    let mut count = 0usize;
+                    let mut saw_tail = false;
+                    while count < max_pkts {
+                        self.tx_scratch.clear();
+                        let Some(t) = q.conn.poll_transmit(now, 1, &mut self.tx_scratch) else {
+                            break;
+                        };
+                        if t.size == 0 {
+                            break;
+                        }
+                        if t.size > 20 {
+                            q.burst_bytes_rem =
+                                q.burst_bytes_rem.saturating_sub(t.size.saturating_sub(12));
+                        }
+                        if t.size > 20 && t.size < full_pkt_thresh {
+                            saw_tail = true;
+                        }
+                        tx(flow_addr, &self.tx_scratch[..t.size], now);
+                        count += 1;
+                    }
+                    total_emitted += count;
+                    if count >= max_pkts {
+                        self.more_tx_pending = true;
+                    } else if !q.burst_drained
+                        && (saw_tail
+                            || q.burst_bytes_rem == 0
+                            || now.saturating_duration_since(q.burst_started_at)
+                                >= Duration::from_millis(120))
+                    {
+                        q.burst_drained = true;
+                        q.burst_bytes_rem = 0;
+                    }
+                }
+            }
         }
         total_emitted
     }
 
+    pub(crate) fn feed_trunk_rx_owned(&mut self, flow_addr: SocketAddr, pkt: Vec<u8>) {
+        if !pkt.is_empty() {
+            self.rx_queue.push_back((flow_addr, pkt));
+        }
+    }
+
+    pub(crate) fn drive_trunk(
+        &mut self,
+        now: Instant,
+        tx: &mut dyn FnMut(SocketAddr, &[u8], Instant),
+    ) -> Duration {
+        self.drive(&mut ServerOuter::Trunk { tx }, now)
+    }
+
+    pub(crate) fn handle_trunk_poll_event(&mut self, ev: &MioEvent, now: Instant) {
+        if ev.token().0 >= PROXY_SERVER_TOK_BASE {
+            self.handle_outbound_event(ev, now);
+        }
+    }
+
+    pub(crate) fn handle_trunk_dns_wake(&mut self, now: Instant) {
+        self.drain_dns_results(now);
+    }
+
+    pub(crate) fn gc_trunk_timers(&mut self, now: Instant) {
+        self.gc_timers(now);
+    }
+
+    pub(crate) fn shutdown_trunk(&mut self) {
+        self.shutdown_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_down_rates_bytes_per_sec(&self) -> Vec<u64> {
+        self.conns.values().map(|q| q.rate_handle.load()).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_conn_count(&self) -> usize {
+        self.conns.len()
+    }
+
     fn gc_timers(&mut self, now: Instant) {
+        // 清理超时未完成握手的半开内层 QUIC 连接（弥补 idle_timeout=0 下无握手超时）
+        let stale_half_open: Vec<ConnectionHandle> = self
+            .conns
+            .iter()
+            .filter(|(_, q)| {
+                !q.established
+                    && now.saturating_duration_since(q.created_at) >= QUIC_HANDSHAKE_TIMEOUT
+            })
+            .map(|(&ch, _)| ch)
+            .collect();
+        for ch in stale_half_open {
+            self.remove_quic_conn(ch, "handshake_timeout");
+        }
+
         // 清理建连超时的出站 TCP
         let mut timed_out_tcp = Vec::new();
         for (&tok, out) in &self.tcp_outbounds {
@@ -1971,11 +2611,26 @@ impl ProxyServerEngine {
         }
 
         for q in self.conns.values_mut() {
+            let stale_headers: Vec<StreamId> = q
+                .header_streams
+                .iter()
+                .filter(|(_, h)| now.saturating_duration_since(h.created_at) > TCP_CONNECT_TIMEOUT)
+                .map(|(&sid, _)| sid)
+                .collect();
+            for sid in stale_headers {
+                q.header_streams.remove(&sid);
+                if sid.dir() == Dir::Bi {
+                    let _ = q.conn.send_stream(sid).reset(VarInt::from_u32(1));
+                }
+                let _ = q.conn.recv_stream(sid).stop(VarInt::from_u32(1));
+            }
             q.udp_reassembler.gc(now);
         }
+        self.dns_inflight.retain(|_, v| !v.is_empty());
     }
 
     fn shutdown_all(&mut self) {
+        self.remove_all_quic_conns("shutdown");
         let tcp_toks: Vec<Token> = self.tcp_outbounds.keys().copied().collect();
         for tok in tcp_toks {
             self.close_tcp_outbound(tok, false);
@@ -1984,7 +2639,6 @@ impl ProxyServerEngine {
         for tok in udp_toks {
             self.close_udp_outbound(tok);
         }
-        self.conns.clear();
         self.dns_pool.shutdown();
     }
 }
@@ -2025,8 +2679,18 @@ pub fn run_proxy_server(mut cfg: ProxyServerConfig) -> std::io::Result<()> {
     let mut engine = ProxyServerEngine::new(shared_poll.clone(), dns_waker, &cfg)?;
 
     if !quiet {
+        let hbdp_desc = if engine.high_bdp {
+            format!(
+                "on(win={}/{}/{}MiB)",
+                engine.quic_windows.stream_recv_window / (1024 * 1024),
+                engine.quic_windows.conn_send_window / (1024 * 1024),
+                engine.quic_windows.conn_recv_window / (1024 * 1024)
+            )
+        } else {
+            "off".to_string()
+        };
         println!(
-            "[proxy-server] CPU arch={} hw_accel=[{}] recommended={} listen={} max_brutal={:.0}/{:.0}Mbps inner_mtu={} acl_allow={} acl_deny={} reject_private={} ipv4_only={} dtls=dimpl-{} udp_batch={}",
+            "[proxy-server] CPU arch={} hw_accel=[{}] recommended={} listen={} max_brutal={:.0}/{:.0}Mbps inner_mtu={} high_bdp={} acl_allow={} acl_deny={} reject_private={} ipv4_only={} dtls=dimpl-{} udp_batch={}",
             cpu.arch,
             cpu.features.join(", "),
             cpu.recommended.name(),
@@ -2034,6 +2698,7 @@ pub fn run_proxy_server(mut cfg: ProxyServerConfig) -> std::io::Result<()> {
             cfg.max_up_bps as f64 / 1e6,
             cfg.max_down_bps as f64 / 1e6,
             engine.inner_mtu,
+            hbdp_desc,
             cfg.acl.allow.len(),
             cfg.acl.deny.len(),
             cfg.acl.reject_private,
@@ -2218,8 +2883,18 @@ pub fn run_proxy_server_reverse(mut cfg: ReverseProxyServerConfig) -> std::io::R
     let tunnel_key = proxy_tunnel_key();
 
     if !quiet {
+        let hbdp_desc = if engine.high_bdp {
+            format!(
+                "on(win={}/{}/{}MiB)",
+                engine.quic_windows.stream_recv_window / (1024 * 1024),
+                engine.quic_windows.conn_send_window / (1024 * 1024),
+                engine.quic_windows.conn_recv_window / (1024 * 1024)
+            )
+        } else {
+            "off".to_string()
+        };
         println!(
-            "[proxy-rev-server] CPU arch={} hw_accel=[{}] recommended={} target={} max_brutal={:.0}/{:.0}Mbps inner_mtu={} acl_allow={} acl_deny={} reject_private={} ipv4_only={} dtls=dimpl-{} udp_batch={}",
+            "[proxy-rev-server] CPU arch={} hw_accel=[{}] recommended={} target={} max_brutal={:.0}/{:.0}Mbps inner_mtu={} high_bdp={} acl_allow={} acl_deny={} reject_private={} ipv4_only={} dtls=dimpl-{} udp_batch={}",
             cpu.arch,
             cpu.features.join(", "),
             cpu.recommended.name(),
@@ -2227,6 +2902,7 @@ pub fn run_proxy_server_reverse(mut cfg: ReverseProxyServerConfig) -> std::io::R
             cfg.max_up_bps as f64 / 1e6,
             cfg.max_down_bps as f64 / 1e6,
             engine.inner_mtu,
+            hbdp_desc,
             cfg.acl.allow.len(),
             cfg.acl.deny.len(),
             cfg.acl.reject_private,
@@ -2254,7 +2930,27 @@ pub fn run_proxy_server_reverse(mut cfg: ReverseProxyServerConfig) -> std::io::R
     let mut last_telemetry = Instant::now();
     let mut last_stats = last_telemetry;
     let mut last_gc = last_telemetry;
+    let mut had_ready_outer = false;
+    let mut last_outer_epoch: u64 = 0;
     let mut events = Events::with_capacity(MIO_EVENTS_CAP);
+
+    let sync_reverse_outer = |client: &ClientWorker,
+                              engine: &mut ProxyServerEngine,
+                              had_ready_outer: &mut bool,
+                              last_outer_epoch: &mut u64| {
+        let alive = client.has_live_or_migrating_tunnel(tunnel_key);
+        let epoch = client.non_mbb_epoch();
+        if alive {
+            if *had_ready_outer && *last_outer_epoch != 0 && *last_outer_epoch != epoch {
+                engine.remove_all_quic_conns("reverse outer tunnel reconnected (non-MBB)");
+            }
+            *had_ready_outer = true;
+            *last_outer_epoch = epoch;
+        } else if *had_ready_outer {
+            *had_ready_outer = false;
+            engine.remove_all_quic_conns("reverse outer tunnel disconnected");
+        }
+    };
 
     loop {
         if is_shutdown_requested(stop.as_ref(), quiet) {
@@ -2264,6 +2960,12 @@ pub fn run_proxy_server_reverse(mut cfg: ReverseProxyServerConfig) -> std::io::R
         let now = Instant::now();
         client.ensure_persistent_tunnel(tunnel_key, now);
         let (w_outer, mut standby_promoted, mut standby_ready) = client.process_timers_relay(now);
+        sync_reverse_outer(
+            &client,
+            &mut engine,
+            &mut had_ready_outer,
+            &mut last_outer_epoch,
+        );
 
         if now.duration_since(last_gc) >= Duration::from_secs(2) {
             last_gc = now;
@@ -2335,6 +3037,12 @@ pub fn run_proxy_server_reverse(mut cfg: ReverseProxyServerConfig) -> std::io::R
         }
 
         client.process_post_events_relay(now, standby_ready, standby_promoted, graceful_reconnects);
+        sync_reverse_outer(
+            &client,
+            &mut engine,
+            &mut had_ready_outer,
+            &mut last_outer_epoch,
+        );
         client.ensure_persistent_tunnel(tunnel_key, Instant::now());
 
         let post_now = Instant::now();

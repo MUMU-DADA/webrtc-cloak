@@ -12,21 +12,207 @@ mod passthrough;
 mod tests;
 mod worker;
 
-pub use self::passthrough::PassthroughConfig;
 pub(crate) use self::passthrough::PassthroughTable;
+pub use self::passthrough::{PassthroughConfig, PassthroughSlot};
 use self::worker::run_relay_worker;
 pub(crate) use self::worker::RelayEgress;
 use crate::bypass::BypassConfig;
 use crate::client::ClientConfig;
 use crate::constants::outer_udp_hdr_len;
+use crate::constants::PortableAtomicU64 as AtomicU64;
+use crate::hot_reload::RelayHotConfig;
 use crate::protocol::{build_dimpl_config_pool_for, detect_cpu_accel};
 use crate::server::{SeenTxidCache, ServerConfig, SharedV4Registry};
 use crate::telemetry::TelemetryHub;
 use crate::udp_batch::format_udp_batch_mode;
+use mio::Waker;
 use std::cell::Cell;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
+
+/// 多 Worker（`SO_REUSEPORT`）零锁纪元屏障指令集合。
+///
+/// `CtrlCoordinator` 通过 `RelayBarrierBus::apply_and_wait` 广播指令并唤醒全部 `N` 个 Worker，
+/// 必须等齐全部 `N` 个 Worker 应用完毕并回报 `epoch` 后才允许对外签发 `PREPARE_ACK` / `COMMIT_ACK`，
+/// 彻底消除多核窗口期撕裂，同时数据面快路径 0 锁、0 原子争用。
+#[derive(Clone)]
+#[allow(dead_code)]
+pub enum RelayBarrierOp {
+    /// 挂载 2PC `PREPARED` 预热槽位（按 `slot.slot_id` 支持同端口多独立链路并发与零歧义预热）。
+    StagePassthrough(PassthroughSlot),
+    /// 原子将默认槽位的 `staging` 翻转为 `active`，存量旧流继续排空。
+    CommitStaging,
+    /// 原子将指定通道槽位的 `staging` 翻转为 `active`，其他通道零影响。
+    CommitSlot(String),
+    /// 2PC `ABORT` 回滚并释放默认槽位未提交的 `staging`。
+    AbortStaging,
+    /// 2PC `ABORT` 回滚并释放指定通道槽位未提交的 `staging`，其他通道零影响。
+    AbortSlot(String),
+    /// 移除/停用指定通道槽位（存量五元组继续自然排空，新首包不再匹配）。
+    RemoveSlot(String),
+    /// 直接更新指定通道的 `active` 槽位（支持着色首包校验与反探测静默丢弃）。
+    SetActiveSlot(PassthroughSlot),
+    /// 应用完整中继模式/目标热切（`passthrough <-> cloak <-> bypass`）。
+    HotSwitch(RelayHotConfig),
+}
+
+struct RelayBarrierInner {
+    wakers: Vec<Option<Arc<Waker>>>,
+    registered: usize,
+    current_op: Option<(u64, RelayBarrierOp)>,
+    acked_epoch: u64,
+    acked_count: usize,
+}
+
+/// 跨 Worker `mio::Waker` 强一致纪元屏障总线。
+pub struct RelayBarrierBus {
+    epoch: AtomicU64,
+    worker_count: usize,
+    inner: Mutex<RelayBarrierInner>,
+    ack_cv: Condvar,
+}
+
+impl RelayBarrierBus {
+    pub fn new(worker_count: usize) -> Arc<Self> {
+        let n = worker_count.max(1);
+        Arc::new(Self {
+            epoch: AtomicU64::new(0),
+            worker_count: n,
+            inner: Mutex::new(RelayBarrierInner {
+                wakers: vec![None; n],
+                registered: 0,
+                current_op: None,
+                acked_epoch: 0,
+                acked_count: 0,
+            }),
+            ack_cv: Condvar::new(),
+        })
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn worker_count(&self) -> usize {
+        self.worker_count
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn current_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub fn register_worker(&self, worker_id: usize, waker: Arc<Waker>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if worker_id < guard.wakers.len() {
+                if guard.wakers[worker_id].is_none() {
+                    guard.registered += 1;
+                }
+                guard.wakers[worker_id] = Some(waker);
+                self.ack_cv.notify_all();
+            }
+        }
+    }
+
+    /// 等待所有 `N` 个 Worker 均注册好 `mio::Waker`（用于启动或测试同步）。
+    pub fn wait_all_registered(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        while guard.registered < self.worker_count {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let Ok((g, _)) = self.ack_cv.wait_timeout(guard, rem) else {
+                return false;
+            };
+            guard = g;
+        }
+        true
+    }
+
+    /// 推送新纪元指令、唤醒全部 `N` 个 Worker，并阻塞等待全部 `N` 个 Worker 确认完成。
+    pub fn apply_and_wait(&self, op: RelayBarrierOp, timeout: Duration) -> Result<u64, String> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "relay barrier mutex poisoned".to_string())?;
+        // 确保全员已上线注册 Waker
+        while guard.registered < self.worker_count {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(format!(
+                    "relay barrier timed out waiting for workers ({}/{})",
+                    guard.registered, self.worker_count
+                ));
+            }
+            let (g, _) = self
+                .ack_cv
+                .wait_timeout(guard, rem)
+                .map_err(|_| "relay barrier wait error".to_string())?;
+            guard = g;
+        }
+        let next_epoch = self.epoch.load(Ordering::Relaxed) + 1;
+        guard.current_op = Some((next_epoch, op));
+        guard.acked_epoch = next_epoch;
+        guard.acked_count = 0;
+        self.epoch.store(next_epoch, Ordering::Release);
+        let wakers: Vec<Arc<Waker>> = guard.wakers.iter().filter_map(|w| w.clone()).collect();
+        drop(guard);
+
+        for w in wakers {
+            let _ = w.wake();
+        }
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "relay barrier mutex poisoned".to_string())?;
+        while guard.acked_epoch == next_epoch && guard.acked_count < self.worker_count {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(format!(
+                    "relay barrier epoch={} timed out ({}/{} workers acked)",
+                    next_epoch, guard.acked_count, self.worker_count
+                ));
+            }
+            let (g, _) = self
+                .ack_cv
+                .wait_timeout(guard, rem)
+                .map_err(|_| "relay barrier wait error".to_string())?;
+            guard = g;
+        }
+        Ok(next_epoch)
+    }
+
+    pub(crate) fn fetch_op(&self, after_epoch: u64) -> Option<(u64, RelayBarrierOp)> {
+        if self.epoch.load(Ordering::Acquire) <= after_epoch {
+            return None;
+        }
+        let guard = self.inner.lock().ok()?;
+        let (ep, op) = guard.current_op.as_ref()?;
+        if *ep > after_epoch {
+            Some((*ep, op.clone()))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn ack_worker(&self, epoch: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.acked_epoch == epoch {
+                guard.acked_count += 1;
+                if guard.acked_count >= self.worker_count {
+                    self.ack_cv.notify_all();
+                }
+            }
+        }
+    }
+}
 
 thread_local! {
     pub(super) static RELAY_QUIET: Cell<bool> = const { Cell::new(false) };
@@ -65,7 +251,28 @@ pub(super) fn log(worker_id: usize, msg: &str) {
 }
 
 /// 启动原生单进程零回环中继（支持单线程或 `SO_REUSEPORT` 多工作线程）。
-pub fn run_relay(mut cfg: RelayConfig) -> std::io::Result<()> {
+pub fn run_relay(cfg: RelayConfig) -> std::io::Result<()> {
+    let initial_slot = match &cfg.upstream {
+        RelayUpstreamConfig::Passthrough(p) if !cfg.ingress.psk.is_empty() => {
+            let vk = crate::protocol::derive_stun_scope_key_for(
+                &cfg.ingress.psk,
+                cfg.ingress.listen_addr.port(),
+                cfg.ingress.stun_scope.as_deref(),
+                false,
+            );
+            Some(PassthroughSlot::colored("cli-default", p.target_addr, vk))
+        }
+        _ => None,
+    };
+    run_relay_with_bus(cfg, None, initial_slot)
+}
+
+/// 启动带 `RelayBarrierBus` 跨 Worker 纪元屏障与 `PassthroughSlot` 首包着色的中继。
+pub fn run_relay_with_bus(
+    mut cfg: RelayConfig,
+    barrier_bus: Option<Arc<RelayBarrierBus>>,
+    initial_slot: Option<PassthroughSlot>,
+) -> std::io::Result<()> {
     if matches!(cfg.upstream, RelayUpstreamConfig::Reverse(_)) && cfg.ingress.workers > 1 {
         if !cfg.ingress.quiet {
             eprintln!("[relay-rs] WARN: --upstream-mode reverse runs in single-thread rendezvous mode; clamping --workers to 1.");
@@ -209,6 +416,8 @@ pub fn run_relay(mut cfg: RelayConfig) -> std::io::Result<()> {
             seen_txids,
             registry,
             telemetry.clone(),
+            barrier_bus,
+            initial_slot,
         );
         if let Some(ref th) = telemetry {
             th.shutdown();
@@ -225,8 +434,12 @@ pub fn run_relay(mut cfg: RelayConfig) -> std::io::Result<()> {
         let cache = Arc::clone(&seen_txids);
         let reg = Arc::clone(&registry);
         let tel = telemetry.clone();
+        let bus = barrier_bus.clone();
+        let slot = initial_slot.clone();
         handles.push(thread::spawn(move || {
-            if let Err(e) = run_relay_worker(wid, c, true, in_dp, out_dp, cache, reg, tel) {
+            if let Err(e) =
+                run_relay_worker(wid, c, true, in_dp, out_dp, cache, reg, tel, bus, slot)
+            {
                 eprintln!("[relay-rs#{}] error: {}", wid, e);
             }
         }));
@@ -240,6 +453,8 @@ pub fn run_relay(mut cfg: RelayConfig) -> std::io::Result<()> {
         seen_txids,
         registry,
         telemetry.clone(),
+        barrier_bus,
+        initial_slot,
     );
     for h in handles {
         let _ = h.join();

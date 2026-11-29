@@ -3,19 +3,21 @@
 //! 在单一 `mio::Poll` 事件循环中融合：
 //! - 外层 `ClientWorker`（DTLS 1.3 + Dual-SSRC SRTP + Lane Hunt + 0ms MBB + 1-RTT 迁移）；
 //! - 内层 `quinn-proto` Sans-IO 状态机（No-op 加密 + Brutal 拥塞控制 + RFC 9221 Datagram）；
-//! - 本地 SOCKS5 代理（TCP CONNECT + UDP ASSOCIATE，零侵入对接 Mihomo/OpenClash）；
+//! - 本地 SOCKS5 代理（TCP CONNECT + UDP ASSOCIATE，零侵入对接 本地透明代理客户端）；
 //! - 可重复的本地 L4 TCP 端口转发（`--tcp-forward 127.0.0.1:19443=198.51.100.10:443`）；
 //! - 原生 Make-Before-Break 不断网热切换（`--hot-config <PATH>` + `SIGHUP`）：
 //!   不关闭本地监听端口，并行预热新外层+内层 QUIC 隧道，就绪后原子切流，旧隧道活跃 TCP 流继续无感排空至自然结束，预热失败自动回滚零影响。
 
 use super::brutal::{BrutalConfig, BrutalRateHandle};
 use super::proto::{
-    decode_udp_datagram, encode_udp_datagrams, CtrlHello, TargetAddr, TcpForwardRule,
-    UdpFragReassembler, CTRL_HELLO_LEN, STREAM_CMD_TCP, STREAM_STATUS_ACL_DENIED, STREAM_STATUS_OK,
+    canonicalize_ip, decode_udp_datagram, encode_udp_datagrams, CtrlHello, TargetAddr,
+    TcpForwardRule, UdpFragReassembler, CTRL_HELLO_LEN, STREAM_CMD_TCP, STREAM_STATUS_ACL_DENIED,
+    STREAM_STATUS_OK,
 };
 use super::quic_crypto::{
-    build_endpoint_config, build_quic_client_config, build_transport_config,
-    compute_inner_quic_mtu, DEFAULT_QUIC_IDLE_TIMEOUT_SECS,
+    build_a2lite_quic_client_config, build_endpoint_config_for_a2lite, build_quic_client_config,
+    build_transport_config_with_windows, compute_inner_quic_mtu, compute_proxy_quic_windows,
+    A2LiteConfig, ProxyQuicWindows, DEFAULT_QUIC_IDLE_TIMEOUT_SECS,
 };
 use super::{
     log, make_udp_socket, proxy_quic_peer_addr, proxy_tunnel_key, FineTimer, PROXY_QUIET,
@@ -23,8 +25,9 @@ use super::{
 };
 use crate::client::{ClientConfig, ClientWorker, REV_BACKEND_TOK_BASE};
 use crate::constants::{
-    outer_udp_hdr_len, worker_udp_write_buf_len, SharedPoll, LISTEN_TOKEN, MIO_EVENTS_CAP,
-    SOCK_BUF_4MIB, TELEMETRY_DEFAULT_INTERVAL_SECS, WAKE_TOKEN, WORKER_QUIET_STOP_POLL_MS,
+    enable_tcp_keepalive, is_transient_socket_err, outer_udp_hdr_len, worker_udp_write_buf_len,
+    SharedPoll, LISTEN_TOKEN, MIO_EVENTS_CAP, SOCK_BUF_4MIB, TELEMETRY_DEFAULT_INTERVAL_SECS,
+    WAKE_TOKEN, WORKER_QUIET_STOP_POLL_MS,
 };
 #[cfg(unix)]
 use crate::constants::{RELOAD_PIPE_TOKEN, SHUTDOWN_PIPE_TOKEN};
@@ -43,8 +46,8 @@ use mio::event::Event as MioEvent;
 use mio::net::{TcpListener, TcpStream, UdpSocket as MioUdpSocket};
 use mio::{Events, Interest, Poll, Token};
 use quinn_proto::{
-    Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, Event as QuicEvent, ReadError,
-    StreamEvent, StreamId, VarInt, WriteError,
+    Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointEvent, Event as QuicEvent,
+    FinishError, ReadError, StreamEvent, StreamId, VarInt, WriteError,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
@@ -63,10 +66,16 @@ const DYN_TOK_BASE: usize = PROXY_CLIENT_TOK_BASE + 256;
 const STREAM_IO_BUDGET: usize = 256 * 1024;
 /// 单次 `drive()` 刷包最大报文数上限（对齐 quinn-proto 2ms Pacer 突发容量与 32 包 sendmmsg 批处理）。
 const MAX_QUIC_TRANSMITS_PER_PASS: usize = 128;
+/// `--proxy-high-bdp` 高 BDP 模式下的单次 `drive()` 刷包上限（对齐 quinn-proto MAX_BURST_SIZE=256）。
+const HIGH_BDP_MAX_QUIC_TRANSMITS_PER_PASS: usize = 256;
 /// 单次 `drive()` 内最多连续流水线化的整形视频帧轮次（严格逐帧排空短尾包后再喂下一帧，零帧间黏连）。
 const MAX_VIDEO_FRAME_ROUNDS_PER_PASS: usize = 16;
+/// `--proxy-high-bdp` 高 BDP 模式下的单次 `drive()` 最大视频帧轮次。
+const HIGH_BDP_MAX_VIDEO_FRAME_ROUNDS_PER_PASS: usize = 32;
 /// 建连等待队列最长容忍时长（秒）。
 const PENDING_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// 内层 QUIC 握手 + `CtrlHello` 协商超时（秒，防止 `idle_timeout = 0` 下 Initial 退避长达 32 分钟）。
+const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 内层 QUIC 断线后重拨退避（毫秒）。
 const QUIC_RECONNECT_BACKOFF: Duration = Duration::from_millis(300);
 /// 热切换预热备用隧道默认超时时间（秒），超时未完成则自动回滚、不影响现网主隧道。
@@ -90,6 +99,8 @@ pub struct ProxyClientConfig {
     pub down_bps: u64,
     /// 可选内层 QUIC MTU 覆盖（字节，`None` 默认收敛至 1200B 对齐 WebRTC/Hy2 伪装包长）。
     pub proxy_mtu: Option<u16>,
+    /// 启用高 BDP / 大内存吞吐优化（按带宽动态放大内层 QUIC 窗口 + 每流 64KiB 用户态预读缓冲；默认关闭以兼顾低内存路由器）。
+    pub high_bdp: bool,
     /// 可选热切换配置文件路径（收到 `SIGHUP` 或 `reload_trigger` 时原子读取并执行 Make-Before-Break 热切换）。
     pub hot_config_path: Option<String>,
     /// 可选测试/嵌入式代码触发热重载信号（生产 CLI 通过 Unix `SIGHUP` 自动触发）。
@@ -111,6 +122,8 @@ pub struct ReverseProxyClientConfig {
     pub down_bps: u64,
     /// 可选内层 QUIC MTU 覆盖（字节，`None` 默认收敛至 1200B 对齐 WebRTC/Hy2 伪装包长）。
     pub proxy_mtu: Option<u16>,
+    /// 启用高 BDP / 大内存吞吐优化（默认关闭）。
+    pub high_bdp: bool,
 }
 
 enum ClientOuter<'a> {
@@ -122,6 +135,10 @@ enum ClientOuter<'a> {
         worker: &'a mut ServerWorker,
         flow_addr: Option<SocketAddr>,
     },
+    Trunk {
+        tx: &'a mut dyn FnMut(&[u8], Instant),
+        ready: bool,
+    },
 }
 
 impl ClientOuter<'_> {
@@ -132,6 +149,7 @@ impl ClientOuter<'_> {
                 worker.ready_upstream_tok(*tunnel_key).is_some()
             }
             ClientOuter::Reverse { flow_addr, .. } => flow_addr.is_some(),
+            ClientOuter::Trunk { ready, .. } => *ready,
         }
     }
 
@@ -145,6 +163,9 @@ impl ClientOuter<'_> {
                 if let Some(fa) = *flow_addr {
                     worker.deliver_downlink_single(fa, pkt, now);
                 }
+            }
+            ClientOuter::Trunk { tx, .. } => {
+                tx(pkt, now);
             }
         }
     }
@@ -163,6 +184,7 @@ enum ClientTcpState {
     WaitQuicReady {
         target: TargetAddr,
         is_socks5: bool,
+        early_data: Vec<u8>,
         created_at: Instant,
     },
     /// 已发送 `[STREAM_CMD_TCP, target]`，等待服务端返回 1 字节状态码。
@@ -180,6 +202,9 @@ enum ClientTcpState {
         stream_id: StreamId,
         pending_to_quic: Vec<u8>,
         q_pos: usize,
+        /// 仅在 `--proxy-high-bdp` 下启用：64KiB 用户态读缓冲，按原视频帧边界切分减少 TCP read() 系统调用。
+        tcp_rx_cache: Vec<u8>,
+        tcp_rx_pos: usize,
         pending_to_tcp: Vec<u8>,
         t_pos: usize,
         tcp_eof: bool,
@@ -207,6 +232,7 @@ struct ClientTcpConn {
 struct ClientUdpSession {
     udp_tok: Token,
     sock: MioUdpSocket,
+    expected_ip: Option<IpAddr>,
     client_peer: Option<SocketAddr>,
 }
 
@@ -214,10 +240,14 @@ struct InnerQuicConn {
     handle: ConnectionHandle,
     conn: Connection,
     rate_handle: Arc<BrutalRateHandle>,
+    created_at: Instant,
     established: bool,
     ctrl_stream: Option<StreamId>,
     ctrl_rx: Vec<u8>,
     ctrl_negotiated: bool,
+    ctrl_sent_rates: (u64, u64),
+    server_max_up_bps: Option<u64>,
+    pending_rate_sync: Option<(u64, u64)>,
     /// True once the previous video-frame-shaped TCP->QUIC uplink burst has drained its tail packet.
     burst_drained: bool,
     burst_bytes_rem: usize,
@@ -233,12 +263,17 @@ struct QuicTunnel {
     up_bps: u64,
     down_bps: u64,
     inner_mtu: u16,
+    high_bdp: bool,
+    is_a2lite: bool,
+    quic_windows: ProxyQuicWindows,
     quic: Option<InnerQuicConn>,
     last_quic_attempt: Option<Instant>,
     rx_queue: VecDeque<Vec<u8>>,
+    pending_close_tx: VecDeque<Vec<u8>>,
     tx_batch: Option<UdpSendBatch>,
     more_tx_pending: bool,
     had_ready_outer: bool,
+    last_outer_epoch: u64,
 }
 
 impl QuicTunnel {
@@ -248,22 +283,30 @@ impl QuicTunnel {
         outer_addr: SocketAddr,
         wan_mtu: usize,
         proxy_mtu: Option<u16>,
+        high_bdp: bool,
         udp_batch: usize,
         up_bps: u64,
         down_bps: u64,
+        a2lite: Option<A2LiteConfig>,
     ) -> Self {
         let outer_hdr = outer_udp_hdr_len(outer_addr);
         let inner_mtu = compute_inner_quic_mtu(wan_mtu, outer_hdr, proxy_mtu);
-        let ep_cfg = build_endpoint_config(inner_mtu);
+        let ep_cfg = build_endpoint_config_for_a2lite(inner_mtu, a2lite.as_ref());
         let endpoint = Endpoint::new(Arc::new(ep_cfg), None, true, None);
-        let brutal_cfg = Arc::new(BrutalConfig::new(up_bps / 8));
-        let transport = build_transport_config(
+        let brutal_cfg = Arc::new(BrutalConfig::new(up_bps / 8).with_high_bdp(high_bdp));
+        let quic_windows = compute_proxy_quic_windows(high_bdp, up_bps.max(down_bps));
+        let transport = build_transport_config_with_windows(
             inner_mtu,
             Arc::clone(&brutal_cfg),
             DEFAULT_QUIC_IDLE_TIMEOUT_SECS,
             None,
+            quic_windows,
         );
-        let quic_client_cfg = build_quic_client_config(transport);
+        let is_a2lite = a2lite.is_some();
+        let quic_client_cfg = match a2lite {
+            Some(a2) => build_a2lite_quic_client_config(transport, a2),
+            None => build_quic_client_config(transport),
+        };
         let wbuf_len = worker_udp_write_buf_len(wan_mtu);
         let tx_batch =
             is_udp_batch_active(udp_batch).then(|| UdpSendBatch::new(udp_batch, wbuf_len));
@@ -275,12 +318,17 @@ impl QuicTunnel {
             up_bps,
             down_bps,
             inner_mtu,
+            high_bdp,
+            is_a2lite,
+            quic_windows,
             quic: None,
             last_quic_attempt: None,
             rx_queue: VecDeque::with_capacity(64),
+            pending_close_tx: VecDeque::with_capacity(8),
             tx_batch,
             more_tx_pending: false,
             had_ready_outer: false,
+            last_outer_epoch: 0,
         }
     }
 
@@ -306,10 +354,14 @@ impl QuicTunnel {
                     handle,
                     conn,
                     rate_handle,
+                    created_at: now,
                     established: false,
                     ctrl_stream: None,
                     ctrl_rx: Vec::with_capacity(CTRL_HELLO_LEN),
                     ctrl_negotiated: false,
+                    ctrl_sent_rates: (0, 0),
+                    server_max_up_bps: None,
+                    pending_rate_sync: None,
                     burst_drained: true,
                     burst_bytes_rem: 0,
                     burst_started_at: now,
@@ -394,11 +446,13 @@ impl ProxyClientEngine {
             cfg.client.server_addr,
             cfg.client.wan_mtu,
             cfg.proxy_mtu,
+            cfg.high_bdp,
             cfg.client.udp_batch,
             cfg.socks_listen,
             &cfg.tcp_forwards,
             cfg.up_bps,
             cfg.down_bps,
+            None,
         )
     }
 
@@ -408,11 +462,41 @@ impl ProxyClientEngine {
             cfg.server.listen_addr,
             cfg.server.wan_mtu,
             cfg.proxy_mtu,
+            cfg.high_bdp,
             cfg.server.udp_batch,
             cfg.socks_listen,
             &cfg.tcp_forwards,
             cfg.up_bps,
             cfg.down_bps,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_for_trunk(
+        poll: SharedPoll,
+        outer_addr: SocketAddr,
+        wan_mtu: usize,
+        proxy_mtu: Option<u16>,
+        high_bdp: bool,
+        socks_listen: Option<SocketAddr>,
+        tcp_forwards: &[TcpForwardRule],
+        up_bps: u64,
+        down_bps: u64,
+        a2lite: Option<A2LiteConfig>,
+    ) -> std::io::Result<Self> {
+        Self::new_common(
+            poll,
+            outer_addr,
+            wan_mtu,
+            proxy_mtu,
+            high_bdp,
+            0,
+            socks_listen,
+            tcp_forwards,
+            up_bps,
+            down_bps,
+            a2lite,
         )
     }
 
@@ -422,14 +506,16 @@ impl ProxyClientEngine {
         outer_addr: SocketAddr,
         wan_mtu: usize,
         proxy_mtu: Option<u16>,
+        high_bdp: bool,
         udp_batch: usize,
         socks_listen: Option<SocketAddr>,
         tcp_forwards: &[TcpForwardRule],
         up_bps: u64,
         down_bps: u64,
+        a2lite: Option<A2LiteConfig>,
     ) -> std::io::Result<Self> {
         let primary = QuicTunnel::new(
-            1, outer_addr, wan_mtu, proxy_mtu, udp_batch, up_bps, down_bps,
+            1, outer_addr, wan_mtu, proxy_mtu, high_bdp, udp_batch, up_bps, down_bps, a2lite,
         );
 
         let socks_listener = if let Some(addr) = socks_listen {
@@ -508,14 +594,35 @@ impl ProxyClientEngine {
     }
 
     #[inline]
+    fn primary_high_bdp(&self) -> bool {
+        self.tunnels.primary.high_bdp
+    }
+
+    #[inline]
+    fn primary_quic_windows(&self) -> ProxyQuicWindows {
+        self.tunnels.primary.quic_windows
+    }
+
+    #[inline]
+    fn is_primary_ready(&self) -> bool {
+        self.tunnels
+            .primary
+            .quic
+            .as_ref()
+            .is_some_and(|q| q.established && q.ctrl_negotiated)
+    }
+
+    #[inline]
     fn set_rx_dispatch_tunnel(&mut self, tid: u64) {
         self.rx_dispatch_tunnel_id = tid;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_standby(
         &mut self,
         outer_addr: SocketAddr,
         wan_mtu: usize,
+        high_bdp: bool,
         udp_batch: usize,
         up_bps: u64,
         down_bps: u64,
@@ -527,9 +634,11 @@ impl ProxyClientEngine {
             outer_addr,
             wan_mtu,
             self.proxy_mtu,
+            high_bdp,
             udp_batch,
             up_bps,
             down_bps,
+            None,
         ));
         tid
     }
@@ -610,8 +719,29 @@ impl ProxyClientEngine {
 
     fn reset_quic_conn(&mut self, tid: u64, reason: &str) {
         if let Some(t) = self.tunnels.get_mut(tid) {
-            if let Some(old) = t.quic.take() {
-                let _ = old;
+            if let Some(mut old) = t.quic.take() {
+                let now = Instant::now();
+                if !old.conn.is_closed() {
+                    old.conn
+                        .close(now, VarInt::from_u32(0), Bytes::from_static(b"reset"));
+                }
+                if !reason.starts_with("outer tunnel") && reason != "shutdown" {
+                    self.tx_scratch.clear();
+                    if let Some(tr) = old.conn.poll_transmit(now, 1, &mut self.tx_scratch) {
+                        if tr.size > 0 && t.pending_close_tx.len() < 16 {
+                            t.pending_close_tx
+                                .push_back(self.tx_scratch[..tr.size].to_vec());
+                        }
+                    }
+                }
+                while let Some(ep_ev) = old.conn.poll_endpoint_events() {
+                    let _ = t.endpoint.handle_event(old.handle, ep_ev);
+                }
+                if !old.conn.is_drained() {
+                    let _ = t
+                        .endpoint
+                        .handle_event(old.handle, EndpointEvent::drained());
+                }
                 log(
                     "proxy-client",
                     &format!("inner QUIC#{} closed ({})", tid, reason),
@@ -641,12 +771,30 @@ impl ProxyClientEngine {
         }
     }
 
+    #[inline]
+    fn finish_or_reset_send(conn: &mut Connection, stream_id: StreamId) {
+        if let Err(FinishError::Stopped(code)) = conn.send_stream(stream_id).finish() {
+            let _ = conn.send_stream(stream_id).reset(code);
+        }
+    }
+
     fn close_tcp_conn(&mut self, tok: Token) {
+        self.close_tcp_conn_inner(tok, true);
+    }
+
+    fn close_tcp_conn_clean(&mut self, tok: Token) {
+        self.close_tcp_conn_inner(tok, false);
+    }
+
+    fn close_tcp_conn_inner(&mut self, tok: Token, reset_quic: bool) {
         let Some(mut c) = self.tcp_conns.remove(&tok) else {
             return;
         };
         let _ = self.poll.registry().deregister(&mut c.stream);
         match c.state {
+            ClientTcpState::WaitQuicReady { .. } => {
+                self.pending_open_toks.retain(|&t| t != tok);
+            }
             ClientTcpState::WaitServerReply {
                 tunnel_id,
                 stream_id,
@@ -658,10 +806,12 @@ impl ProxyClientEngine {
                 ..
             } => {
                 self.tok_by_stream.remove(&(tunnel_id, stream_id));
-                if let Some(t) = self.tunnels.get_mut(tunnel_id) {
-                    if let Some(ref mut q) = t.quic {
-                        let _ = q.conn.send_stream(stream_id).reset(VarInt::from_u32(0));
-                        let _ = q.conn.recv_stream(stream_id).stop(VarInt::from_u32(0));
+                if reset_quic {
+                    if let Some(t) = self.tunnels.get_mut(tunnel_id) {
+                        if let Some(ref mut q) = t.quic {
+                            let _ = q.conn.send_stream(stream_id).reset(VarInt::from_u32(0));
+                            let _ = q.conn.recv_stream(stream_id).stop(VarInt::from_u32(0));
+                        }
                     }
                 }
             }
@@ -707,16 +857,22 @@ impl ProxyClientEngine {
     fn accept_socks(&mut self) {
         let mut accepted = Vec::new();
         if let Some(ref listener) = self.socks_listener {
-            loop {
+            let mut transient_errs = 0usize;
+            while accepted.len() < 256 {
                 match listener.accept() {
                     Ok((stream, _)) => accepted.push(stream),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if is_transient_socket_err(&e) && transient_errs < 64 => {
+                        transient_errs += 1;
+                        continue;
+                    }
                     Err(_) => break,
                 }
             }
         }
         for mut stream in accepted {
             let _ = stream.set_nodelay(true);
+            enable_tcp_keepalive(&stream);
             let tok = self.alloc_dyn_token();
             if self
                 .poll
@@ -744,10 +900,15 @@ impl ProxyClientEngine {
     fn accept_forward(&mut self, idx: usize, now: Instant) {
         let mut accepted = Vec::new();
         let target = if let Some((_, ref listener, ref tgt)) = self.fwd_listeners.get(idx) {
-            loop {
+            let mut transient_errs = 0usize;
+            while accepted.len() < 256 {
                 match listener.accept() {
                     Ok((stream, _)) => accepted.push(stream),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if is_transient_socket_err(&e) && transient_errs < 64 => {
+                        transient_errs += 1;
+                        continue;
+                    }
                     Err(_) => break,
                 }
             }
@@ -757,6 +918,7 @@ impl ProxyClientEngine {
         };
         for mut stream in accepted {
             let _ = stream.set_nodelay(true);
+            enable_tcp_keepalive(&stream);
             let tok = self.alloc_dyn_token();
             if self
                 .poll
@@ -774,11 +936,12 @@ impl ProxyClientEngine {
                     state: ClientTcpState::WaitQuicReady {
                         target: target.clone(),
                         is_socks5: false,
+                        early_data: Vec::new(),
                         created_at: now,
                     },
                 },
             );
-            if !self.try_open_stream_for_tok(tok) {
+            if !self.try_open_stream_for_tok(tok) && !self.pending_open_toks.contains(&tok) {
                 self.pending_open_toks.push_back(tok);
             }
         }
@@ -797,28 +960,54 @@ impl ProxyClientEngine {
         let Some(conn_entry) = self.tcp_conns.get_mut(&tok) else {
             return true;
         };
-        let (target, is_socks5) = match &conn_entry.state {
+        let (target, is_socks5, early_data) = match &mut conn_entry.state {
             ClientTcpState::WaitQuicReady {
-                target, is_socks5, ..
-            } => (target.clone(), *is_socks5),
+                target,
+                is_socks5,
+                early_data,
+                ..
+            } => (target.clone(), *is_socks5, std::mem::take(early_data)),
             _ => return true,
         };
         let primary_id = self.tunnels.primary.id;
         let Some(ref mut q) = self.tunnels.primary.quic else {
+            if let Some(c) = self.tcp_conns.get_mut(&tok) {
+                if let ClientTcpState::WaitQuicReady {
+                    early_data: ref mut ed,
+                    ..
+                } = c.state
+                {
+                    *ed = early_data;
+                }
+            }
             return false;
         };
         let Some(stream_id) = q.conn.streams().open(Dir::Bi) else {
+            if let Some(c) = self.tcp_conns.get_mut(&tok) {
+                if let ClientTcpState::WaitQuicReady {
+                    early_data: ref mut ed,
+                    ..
+                } = c.state
+                {
+                    *ed = early_data;
+                }
+            }
             return false;
         };
-        let mut hdr = Vec::with_capacity(32);
+        let mut hdr = Vec::with_capacity(32 + early_data.len());
         hdr.push(STREAM_CMD_TCP);
         target.encode(&mut hdr);
+        if !early_data.is_empty() {
+            hdr.extend_from_slice(&early_data);
+        }
         let mut q_pos = 0usize;
         while q_pos < hdr.len() {
             match q.conn.send_stream(stream_id).write(&hdr[q_pos..]) {
                 Ok(0) | Err(WriteError::Blocked) => break,
                 Ok(n) => q_pos += n,
                 Err(_) => {
+                    let _ = q.conn.send_stream(stream_id).reset(VarInt::from_u32(0));
+                    let _ = q.conn.recv_stream(stream_id).stop(VarInt::from_u32(0));
                     self.close_tcp_conn(tok);
                     return true;
                 }
@@ -846,12 +1035,14 @@ impl ProxyClientEngine {
 
     fn handle_tcp_writable(&mut self, tok: Token) {
         let mut close_now = false;
+        let mut clean_close = false;
         let mut next_interest: Option<Interest> = None;
         let mut drain_quic_stream: Option<(u64, StreamId)> = None;
+        let mut advance_pipelined_socks = false;
 
         if let Some(c) = self.tcp_conns.get_mut(&tok) {
             match &mut c.state {
-                ClientTcpState::SocksGreeting { tx, tx_pos, .. } => {
+                ClientTcpState::SocksGreeting { rx, tx, tx_pos } => {
                     while *tx_pos < tx.len() {
                         match c.stream.write(&tx[*tx_pos..]) {
                             Ok(0) => {
@@ -867,9 +1058,9 @@ impl ProxyClientEngine {
                         }
                     }
                     if !close_now && *tx_pos >= tx.len() {
-                        c.state = ClientTcpState::SocksRequest {
-                            rx: Vec::with_capacity(64),
-                        };
+                        let leftover = std::mem::take(rx);
+                        advance_pipelined_socks = !leftover.is_empty();
+                        c.state = ClientTcpState::SocksRequest { rx: leftover };
                         next_interest = Some(Interest::READABLE);
                     }
                 }
@@ -944,6 +1135,7 @@ impl ProxyClientEngine {
                             let _ = c.stream.shutdown(Shutdown::Write);
                             if *tcp_eof && pending_to_quic.is_empty() {
                                 close_now = true;
+                                clean_close = true;
                             }
                         } else {
                             drain_quic_stream = Some((*tunnel_id, *stream_id));
@@ -960,11 +1152,18 @@ impl ProxyClientEngine {
         }
 
         if close_now {
-            self.close_tcp_conn(tok);
+            if clean_close {
+                self.close_tcp_conn_clean(tok);
+            } else {
+                self.close_tcp_conn(tok);
+            }
             return;
         }
         if let Some(want) = next_interest {
             self.update_tcp_interest(tok, want);
+        }
+        if advance_pipelined_socks {
+            self.handle_tcp_readable(tok, Instant::now());
         }
         if let Some((tid, sid)) = drain_quic_stream {
             self.pump_quic_to_tcp(tid, sid);
@@ -975,9 +1174,10 @@ impl ProxyClientEngine {
         enum Action {
             None,
             Close,
+            CloseClean,
             UpdateInterest(Interest),
             TryOpenStream,
-            SetupUdpAssociate,
+            SetupUdpAssociate(TargetAddr),
         }
         let mut action = Action::None;
 
@@ -995,7 +1195,7 @@ impl ProxyClientEngine {
                             }
                             Ok(n) => {
                                 rx.extend_from_slice(&self.io_buf[..n]);
-                                if rx.len() > 260 {
+                                if rx.len() > 512 {
                                     action = Action::Close;
                                     break;
                                 }
@@ -1020,6 +1220,7 @@ impl ProxyClientEngine {
                                         c.state = ClientTcpState::SocksRequest { rx: leftover };
                                     }
                                     Ok(n) => {
+                                        rx.drain(..2 + nm);
                                         *tx = reply[n..].to_vec();
                                         *tx_pos = 0;
                                         action = Action::UpdateInterest(
@@ -1027,6 +1228,7 @@ impl ProxyClientEngine {
                                         );
                                     }
                                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                        rx.drain(..2 + nm);
                                         *tx = reply.to_vec();
                                         *tx_pos = 0;
                                         action = Action::UpdateInterest(
@@ -1060,6 +1262,8 @@ impl ProxyClientEngine {
                     stream_id,
                     pending_to_quic,
                     q_pos,
+                    tcp_rx_cache,
+                    tcp_rx_pos,
                     pending_to_tcp,
                     tcp_eof,
                     quic_eof,
@@ -1075,6 +1279,7 @@ impl ProxyClientEngine {
                         return;
                     };
                     let inner_mtu = tunnel.inner_mtu;
+                    let high_bdp = tunnel.high_bdp;
                     let Some(ref mut q) = tunnel.quic else {
                         self.close_tcp_conn(tok);
                         return;
@@ -1094,23 +1299,80 @@ impl ProxyClientEngine {
                     let mut total_written = 0usize;
                     let mut hit_would_block = false;
                     while budget > 0 {
-                        let cap = self.io_buf.len().min(budget);
+                        if high_bdp && *tcp_rx_pos < tcp_rx_cache.len() {
+                            let avail = tcp_rx_cache.len() - *tcp_rx_pos;
+                            let take = avail.min(budget);
+                            let end = *tcp_rx_pos + take;
+                            budget = budget.saturating_sub(take);
+                            let mut written = 0usize;
+                            let mut write_blocked = false;
+                            while written < take {
+                                match q
+                                    .conn
+                                    .send_stream(sid)
+                                    .write(&tcp_rx_cache[*tcp_rx_pos + written..end])
+                                {
+                                    Ok(0) | Err(WriteError::Blocked) => {
+                                        write_blocked = true;
+                                        break;
+                                    }
+                                    Ok(w) => {
+                                        written += w;
+                                        total_written = total_written.saturating_add(w);
+                                    }
+                                    Err(_) => {
+                                        action = Action::Close;
+                                        write_blocked = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if matches!(action, Action::Close) {
+                                hit_would_block = true;
+                                break;
+                            }
+                            if write_blocked {
+                                pending_to_quic
+                                    .extend_from_slice(&tcp_rx_cache[*tcp_rx_pos + written..end]);
+                                *q_pos = 0;
+                                *tcp_rx_pos = end;
+                                if *tcp_rx_pos >= tcp_rx_cache.len() {
+                                    tcp_rx_cache.clear();
+                                    *tcp_rx_pos = 0;
+                                }
+                                hit_would_block = true;
+                                break;
+                            }
+                            *tcp_rx_pos = end;
+                            if *tcp_rx_pos >= tcp_rx_cache.len() {
+                                tcp_rx_cache.clear();
+                                *tcp_rx_pos = 0;
+                            }
+                            continue;
+                        }
+                        let cap = if high_bdp {
+                            self.io_buf.len()
+                        } else {
+                            self.io_buf.len().min(budget)
+                        };
                         match c.stream.read(&mut self.io_buf[..cap]) {
                             Ok(0) => {
                                 *tcp_eof = true;
                                 hit_would_block = true;
-                                let _ = q.conn.send_stream(sid).finish();
+                                Self::finish_or_reset_send(&mut q.conn, sid);
                                 if *quic_eof && pending_to_tcp.is_empty() {
-                                    action = Action::Close;
+                                    action = Action::CloseClean;
                                 }
                                 break;
                             }
                             Ok(n) => {
-                                budget = budget.saturating_sub(n);
+                                let take = n.min(budget);
+                                budget = budget.saturating_sub(take);
                                 let mut written = 0usize;
                                 let mut write_blocked = false;
-                                while written < n {
-                                    match q.conn.send_stream(sid).write(&self.io_buf[written..n]) {
+                                while written < take {
+                                    match q.conn.send_stream(sid).write(&self.io_buf[written..take])
+                                    {
                                         Ok(0) | Err(WriteError::Blocked) => {
                                             write_blocked = true;
                                             break;
@@ -1126,12 +1388,17 @@ impl ProxyClientEngine {
                                         }
                                     }
                                 }
+                                if n > take {
+                                    tcp_rx_cache.clear();
+                                    tcp_rx_cache.extend_from_slice(&self.io_buf[take..n]);
+                                    *tcp_rx_pos = 0;
+                                }
                                 if matches!(action, Action::Close) {
                                     hit_would_block = true;
                                     break;
                                 }
                                 if write_blocked {
-                                    pending_to_quic.extend_from_slice(&self.io_buf[written..n]);
+                                    pending_to_quic.extend_from_slice(&self.io_buf[written..take]);
                                     *q_pos = 0;
                                     hit_would_block = true;
                                     break;
@@ -1173,12 +1440,14 @@ impl ProxyClientEngine {
                     loop {
                         match c.stream.read(&mut self.io_buf[..512]) {
                             Ok(0) => {
-                                action = Action::Close;
+                                if rx.is_empty() {
+                                    action = Action::Close;
+                                }
                                 break;
                             }
                             Ok(n) => {
                                 rx.extend_from_slice(&self.io_buf[..n]);
-                                if rx.len() > 512 {
+                                if rx.len() > 4096 {
                                     action = Action::Close;
                                     break;
                                 }
@@ -1196,17 +1465,19 @@ impl ProxyClientEngine {
                         } else {
                             let cmd = rx[1];
                             match TargetAddr::decode(&rx[3..]) {
-                                Ok(Some((target, _consumed))) => match cmd {
+                                Ok(Some((target, consumed))) => match cmd {
                                     0x01 => {
+                                        let early_data = rx[3 + consumed..].to_vec();
                                         c.state = ClientTcpState::WaitQuicReady {
                                             target,
                                             is_socks5: true,
+                                            early_data,
                                             created_at: now,
                                         };
                                         action = Action::TryOpenStream;
                                     }
                                     0x03 => {
-                                        action = Action::SetupUdpAssociate;
+                                        action = Action::SetupUdpAssociate(target);
                                     }
                                     _ => {
                                         let rep = socks5_reply(0x07, None);
@@ -1229,6 +1500,7 @@ impl ProxyClientEngine {
         match action {
             Action::None => {}
             Action::Close => self.close_tcp_conn(tok),
+            Action::CloseClean => self.close_tcp_conn_clean(tok),
             Action::UpdateInterest(want) => {
                 self.update_tcp_interest(tok, want);
                 if want.is_writable() {
@@ -1236,23 +1508,36 @@ impl ProxyClientEngine {
                 }
             }
             Action::TryOpenStream => {
-                if !self.try_open_stream_for_tok(tok) {
+                if !self.try_open_stream_for_tok(tok) && !self.pending_open_toks.contains(&tok) {
                     self.pending_open_toks.push_back(tok);
                 }
             }
-            Action::SetupUdpAssociate => {
-                self.setup_socks_udp_associate(tok);
+            Action::SetupUdpAssociate(target) => {
+                self.setup_socks_udp_associate(tok, target);
             }
         }
     }
 
-    fn setup_socks_udp_associate(&mut self, ctrl_tok: Token) {
-        let bind_ip = self
+    fn setup_socks_udp_associate(&mut self, ctrl_tok: Token, req_target: TargetAddr) {
+        let (bind_ip, ctrl_peer_ip) = self
             .tcp_conns
             .get(&ctrl_tok)
-            .and_then(|c| c.stream.local_addr().ok())
-            .map(|a| a.ip())
-            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            .map(|c| {
+                let loc = c
+                    .stream
+                    .local_addr()
+                    .ok()
+                    .map(|a| a.ip())
+                    .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                let peer = c.stream.peer_addr().ok().map(|a| canonicalize_ip(a.ip()));
+                (loc, peer)
+            })
+            .unwrap_or((IpAddr::V4(Ipv4Addr::LOCALHOST), None));
+        let expected_ip = match req_target {
+            TargetAddr::V4(v4, _) if !v4.is_unspecified() => Some(IpAddr::V4(v4)),
+            TargetAddr::V6(v6, _) if !v6.is_unspecified() => Some(canonicalize_ip(IpAddr::V6(v6))),
+            _ => ctrl_peer_ip,
+        };
         let mut udp_sock = match make_udp_socket(SocketAddr::new(bind_ip, 0), SOCK_BUF_4MIB) {
             Ok(s) => s,
             Err(_) => {
@@ -1284,6 +1569,7 @@ impl ProxyClientEngine {
             ClientUdpSession {
                 udp_tok,
                 sock: udp_sock,
+                expected_ip,
                 client_peer: None,
             },
         );
@@ -1304,12 +1590,23 @@ impl ProxyClientEngine {
     fn handle_local_udp_readable(&mut self, session_id: u32) {
         let mut pkts: Vec<(SocketAddr, TargetAddr, Vec<u8>)> = Vec::new();
         if let Some(sess) = self.udp_sessions.get_mut(&session_id) {
-            loop {
+            let mut transient_errs = 0usize;
+            while pkts.len() < 256 {
                 let (n, src) = match sess.sock.recv_from(&mut self.udp_buf) {
                     Ok(v) => v,
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if is_transient_socket_err(&e) && transient_errs < 64 => {
+                        transient_errs += 1;
+                        continue;
+                    }
                     Err(_) => break,
                 };
+                if sess
+                    .expected_ip
+                    .is_some_and(|eip| canonicalize_ip(src.ip()) != eip)
+                {
+                    continue;
+                }
                 if n < 7 || self.udp_buf[0] != 0 || self.udp_buf[1] != 0 || self.udp_buf[2] != 0 {
                     continue;
                 }
@@ -1348,6 +1645,7 @@ impl ProxyClientEngine {
             return;
         };
         let mut close_now = false;
+        let mut clean_close = false;
         let mut finish_now = false;
         let mut resume_tcp_read = false;
         if let (Some(c), Some(ref mut q)) = (
@@ -1408,6 +1706,7 @@ impl ProxyClientEngine {
                             finish_now = true;
                             if *quic_eof && pending_to_tcp.is_empty() {
                                 close_now = true;
+                                clean_close = true;
                             }
                         } else {
                             resume_tcp_read = true;
@@ -1417,12 +1716,16 @@ impl ProxyClientEngine {
                 _ => {}
             }
             if finish_now {
-                let _ = q.conn.send_stream(stream_id).finish();
+                Self::finish_or_reset_send(&mut q.conn, stream_id);
             }
         }
         if close_now {
-            self.close_tcp_conn(tok);
-        } else if resume_tcp_read {
+            if clean_close {
+                self.close_tcp_conn_clean(tok);
+            } else {
+                self.close_tcp_conn(tok);
+            }
+        } else if resume_tcp_read && !self.deferred_tcp_reads.contains(&tok) {
             self.deferred_tcp_reads.push_back(tok);
         }
     }
@@ -1483,6 +1786,7 @@ impl ProxyClientEngine {
                 self.close_tcp_conn(tok);
                 return;
             }
+            let mut rejected_stream: Option<(u64, StreamId)> = None;
             if let Some(status) = got_status {
                 if let Some(c) = self.tcp_conns.get_mut(&tok) {
                     if let ClientTcpState::WaitServerReply {
@@ -1509,6 +1813,8 @@ impl ProxyClientEngine {
                                 stream_id,
                                 pending_to_quic: p_q,
                                 q_pos: qp,
+                                tcp_rx_cache: Vec::new(),
+                                tcp_rx_pos: 0,
                                 pending_to_tcp: out,
                                 t_pos: 0,
                                 tcp_eof: teof,
@@ -1521,6 +1827,7 @@ impl ProxyClientEngine {
                             } else {
                                 0x05
                             };
+                            rejected_stream = Some((*tunnel_id, stream_id));
                             if *is_socks5 {
                                 c.state = ClientTcpState::FlushAndClose {
                                     tx: socks5_reply(rep, None),
@@ -1534,6 +1841,15 @@ impl ProxyClientEngine {
                     }
                 }
             }
+            if let Some((r_tid, r_sid)) = rejected_stream {
+                // 服务端拒连（如 ACL 拒绝）时立刻清理 tok_by_stream 并双侧关闭 QUIC 流，
+                // 防止转入 FlushAndClose 后丢失流引用而导致服务端 recv 槽位永久泄漏！
+                self.tok_by_stream.remove(&(r_tid, r_sid));
+                if let Some(ref mut q) = self.tunnels.get_mut(r_tid).and_then(|t| t.quic.as_mut()) {
+                    let _ = q.conn.send_stream(r_sid).reset(VarInt::from_u32(0));
+                    let _ = q.conn.recv_stream(r_sid).stop(VarInt::from_u32(0));
+                }
+            }
             if close_now {
                 self.close_tcp_conn(tok);
                 return;
@@ -1542,7 +1858,8 @@ impl ProxyClientEngine {
                 if matches!(
                     self.tcp_conns.get(&tok).map(|c| &c.state),
                     Some(ClientTcpState::Relaying { .. })
-                ) {
+                ) && !self.deferred_tcp_reads.contains(&tok)
+                {
                     self.deferred_tcp_reads.push_back(tok);
                 }
                 self.update_tcp_interest(tok, Interest::READABLE | Interest::WRITABLE);
@@ -1551,10 +1868,12 @@ impl ProxyClientEngine {
                     return;
                 }
             }
+            need_writable = false;
         }
 
         // 2) 处于 Relaying 状态且 pending_to_tcp 为空时直接从 QUIC 搬运到 TCP
         let mut hit_quic_blocked = true;
+        let mut clean_close = false;
         if let (Some(c), Some(ref mut q)) = (
             self.tcp_conns.get_mut(&tok),
             self.tunnels.get_mut(tid).and_then(|t| t.quic.as_mut()),
@@ -1614,6 +1933,7 @@ impl ProxyClientEngine {
                                     let _ = c.stream.shutdown(Shutdown::Write);
                                     if *tcp_eof && pending_to_quic.is_empty() {
                                         close_now = true;
+                                        clean_close = true;
                                     }
                                 }
                                 break;
@@ -1631,57 +1951,119 @@ impl ProxyClientEngine {
                     }
                     let _ = chunks.finalize();
                 } else {
+                    *quic_eof = true;
                     hit_quic_blocked = true;
+                    if pending_to_tcp.is_empty() {
+                        let _ = c.stream.shutdown(Shutdown::Write);
+                        if *tcp_eof && pending_to_quic.is_empty() {
+                            close_now = true;
+                            clean_close = true;
+                        }
+                    }
                 }
             }
         }
 
         if close_now {
-            self.close_tcp_conn(tok);
+            if clean_close {
+                self.close_tcp_conn_clean(tok);
+            } else {
+                self.close_tcp_conn(tok);
+            }
         } else {
             if need_writable {
                 self.update_tcp_interest(tok, Interest::READABLE | Interest::WRITABLE);
             }
-            if !hit_quic_blocked {
+            if !hit_quic_blocked && !self.deferred_quic_reads.contains(&(tid, stream_id)) {
                 self.deferred_quic_reads.push_back((tid, stream_id));
             }
         }
     }
 
     fn pump_ctrl_stream(&mut self, tid: u64, stream_id: StreamId) {
-        let Some(tunnel) = self.tunnels.get_mut(tid) else {
-            return;
-        };
-        let inner_mtu = tunnel.inner_mtu;
-        let Some(ref mut q) = tunnel.quic else {
-            return;
-        };
-        if q.ctrl_negotiated {
-            return;
-        }
-        if let Ok(mut chunks) = q.conn.recv_stream(stream_id).read(true) {
-            while let Ok(Some(chunk)) = chunks.next(64) {
-                q.ctrl_rx.extend_from_slice(&chunk.bytes);
+        let mut ctrl_failed = false;
+        let mut post_hello_sync: Option<(u64, u64)> = None;
+        if let Some(tunnel) = self.tunnels.get_mut(tid) {
+            let inner_mtu = tunnel.inner_mtu;
+            let crypto_tag = if tunnel.is_a2lite {
+                "A2-Lite PFS"
+            } else {
+                "No-op crypto"
+            };
+            if let Some(ref mut q) = tunnel.quic {
+                if q.ctrl_negotiated {
+                    return;
+                }
+                let mut hit_eof = false;
+                let mut hit_reset = false;
+                if let Ok(mut chunks) = q.conn.recv_stream(stream_id).read(true) {
+                    loop {
+                        match chunks.next(64) {
+                            Ok(Some(chunk)) => {
+                                q.ctrl_rx.extend_from_slice(&chunk.bytes);
+                                if q.ctrl_rx.len() >= CTRL_HELLO_LEN {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {
+                                hit_eof = true;
+                                break;
+                            }
+                            Err(ReadError::Blocked) => break,
+                            Err(ReadError::Reset(_)) => {
+                                hit_reset = true;
+                                break;
+                            }
+                        }
+                    }
+                    let _ = chunks.finalize();
+                } else {
+                    hit_eof = true;
+                }
                 if q.ctrl_rx.len() >= CTRL_HELLO_LEN {
-                    break;
+                    if let Some(hello) = CtrlHello::decode(&q.ctrl_rx) {
+                        q.ctrl_negotiated = true;
+                        let _ = q.conn.recv_stream(stream_id).stop(VarInt::from_u32(0));
+                        q.ctrl_stream = None;
+                        q.server_max_up_bps = Some(hello.up_bps);
+                        let eff_up = tunnel.up_bps.min(hello.up_bps).max(512_000);
+                        let granted_up_bytes =
+                            (eff_up / 8).max(super::brutal::MIN_BRUTAL_BYTES_PER_SEC);
+                        q.rate_handle.store(granted_up_bytes);
+                        if let Some(rates) = q.pending_rate_sync.take() {
+                            post_hello_sync = Some(rates);
+                        } else if q.ctrl_sent_rates != (0, 0)
+                            && (tunnel.up_bps, tunnel.down_bps) != q.ctrl_sent_rates
+                        {
+                            post_hello_sync = Some((tunnel.up_bps, tunnel.down_bps));
+                        }
+                        log(
+                            "proxy-client",
+                            &format!(
+                                "QUIC+Brutal#{} READY ({}, mtu={}) negotiated up={:.1}Mbps down={:.1}Mbps",
+                                tid,
+                                crypto_tag,
+                                inner_mtu,
+                                hello.up_bps as f64 / 1e6,
+                                hello.down_bps as f64 / 1e6
+                            ),
+                        );
+                    } else {
+                        ctrl_failed = true;
+                    }
+                } else if hit_eof || hit_reset {
+                    ctrl_failed = true;
                 }
             }
-            let _ = chunks.finalize();
         }
-        if let Some(hello) = CtrlHello::decode(&q.ctrl_rx) {
-            q.ctrl_negotiated = true;
-            let granted_up_bytes = (hello.up_bps / 8).max(super::brutal::MIN_BRUTAL_BYTES_PER_SEC);
-            q.rate_handle.store(granted_up_bytes);
-            log(
-                "proxy-client",
-                &format!(
-                    "QUIC+Brutal#{} READY (No-op crypto, mtu={}) negotiated up={:.1}Mbps down={:.1}Mbps",
-                    tid,
-                    inner_mtu,
-                    hello.up_bps as f64 / 1e6,
-                    hello.down_bps as f64 / 1e6
-                ),
-            );
+        if ctrl_failed {
+            self.reset_quic_conn(tid, "ctrl stream closed/invalid before CtrlHello");
+            return;
+        }
+        if let Some((up_bps, down_bps)) = post_hello_sync {
+            if tid == self.tunnels.primary.id {
+                let _ = self.push_dynamic_rate(up_bps, down_bps);
+            }
         }
     }
 
@@ -1711,11 +2093,30 @@ impl ProxyClientEngine {
         }
     }
 
-    fn sync_outer_for_tunnel(&mut self, tid: u64, outer_ready: bool, allow_reset_reconnect: bool) {
+    fn sync_outer_for_tunnel(
+        &mut self,
+        tid: u64,
+        outer_alive: bool,
+        outer_epoch: u64,
+        allow_reset_reconnect: bool,
+    ) {
         let mut trigger_reset = false;
         if let Some(t) = self.tunnels.get_mut(tid) {
-            if outer_ready {
+            if outer_alive {
+                if t.had_ready_outer
+                    && t.last_outer_epoch != 0
+                    && outer_epoch != 0
+                    && t.last_outer_epoch != outer_epoch
+                {
+                    trigger_reset = true;
+                    if allow_reset_reconnect {
+                        t.last_quic_attempt = None;
+                    }
+                }
                 t.had_ready_outer = true;
+                if outer_epoch != 0 {
+                    t.last_outer_epoch = outer_epoch;
+                }
             } else if t.had_ready_outer {
                 t.had_ready_outer = false;
                 trigger_reset = true;
@@ -1729,6 +2130,37 @@ impl ProxyClientEngine {
         }
     }
 
+    fn flush_pending_rate_sync(&mut self, tid: u64) {
+        let Some(t) = self.tunnels.get_mut(tid) else {
+            return;
+        };
+        let Some(ref mut q) = t.quic else {
+            return;
+        };
+        if !q.established || !q.ctrl_negotiated {
+            return;
+        }
+        let Some((eff_up, eff_down)) = q.pending_rate_sync else {
+            return;
+        };
+        if let Some(sid) = q.conn.streams().open(Dir::Uni) {
+            let frame = CtrlHello {
+                up_bps: eff_up,
+                down_bps: eff_down,
+            }
+            .encode_rate_update();
+            let wrote = matches!(
+                q.conn.send_stream(sid).write(&frame),
+                Ok(n) if n == frame.len()
+            );
+            if wrote && q.conn.send_stream(sid).finish().is_ok() {
+                q.pending_rate_sync = None;
+            } else {
+                let _ = q.conn.send_stream(sid).reset(VarInt::from_u32(0));
+            }
+        }
+    }
+
     fn drive_tunnel(
         &mut self,
         tid: u64,
@@ -1738,6 +2170,13 @@ impl ProxyClientEngine {
     ) -> Duration {
         let is_primary = self.tunnels.primary.id == tid;
         let outer_ready = outer.is_ready();
+        if outer_ready {
+            if let Some(t) = self.tunnels.get_mut(tid) {
+                while let Some(pkt) = t.pending_close_tx.pop_front() {
+                    outer.send_single(&pkt, now);
+                }
+            }
+        }
         if allow_connect {
             if let Some(t) = self.tunnels.get_mut(tid) {
                 t.ensure_quic_conn(outer_ready, now);
@@ -1746,6 +2185,7 @@ impl ProxyClientEngine {
 
         // 1) 喂入来自外层 WebRTC-Cloak 的下行 QUIC 报文
         let peer_addr = proxy_quic_peer_addr();
+        let mut handshake_timed_out = false;
         if let Some(t) = self.tunnels.get_mut(tid) {
             while let Some(raw) = t.rx_queue.pop_front() {
                 let mut resp_buf = Vec::new();
@@ -1763,28 +2203,38 @@ impl ProxyClientEngine {
                             if q.handle == ch {
                                 q.conn.handle_event(cev);
                             }
+                        } else {
+                            let _ = t.endpoint.handle_event(ch, EndpointEvent::drained());
                         }
                     }
-                    Some(DatagramEvent::Response(_)) if !resp_buf.is_empty() => {
-                        outer.send_single(&resp_buf, now);
-                    }
+                    // 客户端 Endpoint 不应向外回发 Stateless Reset（防 PREPARE 双电路同 label 互踢）
+                    Some(DatagramEvent::Response(_)) => {}
                     _ => {}
                 }
             }
 
             // 2) 推进 QUIC 定时器与 Endpoint 事件
             if let Some(ref mut q) = t.quic {
-                if let Some(tm) = q.conn.poll_timeout() {
-                    if now >= tm {
-                        q.conn.handle_timeout(now);
+                if !(q.established && q.ctrl_negotiated)
+                    && now.saturating_duration_since(q.created_at) >= QUIC_HANDSHAKE_TIMEOUT
+                {
+                    handshake_timed_out = true;
+                } else {
+                    if let Some(tm) = q.conn.poll_timeout() {
+                        if now >= tm {
+                            q.conn.handle_timeout(now);
+                        }
                     }
-                }
-                while let Some(ev) = q.conn.poll_endpoint_events() {
-                    if let Some(cev) = t.endpoint.handle_event(q.handle, ev) {
-                        q.conn.handle_event(cev);
+                    while let Some(ev) = q.conn.poll_endpoint_events() {
+                        if let Some(cev) = t.endpoint.handle_event(q.handle, ev) {
+                            q.conn.handle_event(cev);
+                        }
                     }
                 }
             }
+        }
+        if handshake_timed_out {
+            self.reset_quic_conn(tid, "handshake/ctrl_hello timeout");
         }
 
         // 3) 消费 QUIC 应用事件
@@ -1806,7 +2256,9 @@ impl ProxyClientEngine {
                             if let Some(sid) = q.conn.streams().open(Dir::Bi) {
                                 let hello = CtrlHello { up_bps, down_bps }.encode();
                                 let _ = q.conn.send_stream(sid).write(&hello);
+                                let _ = q.conn.send_stream(sid).finish();
                                 q.ctrl_stream = Some(sid);
+                                q.ctrl_sent_rates = (up_bps, down_bps);
                             }
                         }
                     }
@@ -1824,13 +2276,34 @@ impl ProxyClientEngine {
                 QuicEvent::ConnectionLost { reason } => {
                     lost_reason = Some(format!("{:?}", reason));
                 }
+                QuicEvent::Stream(StreamEvent::Available { dir: Dir::Bi }) => {
+                    if is_primary && !self.pending_open_toks.is_empty() {
+                        let pending: Vec<Token> = self.pending_open_toks.drain(..).collect();
+                        for tok in pending {
+                            if !self.try_open_stream_for_tok(tok)
+                                && self.tcp_conns.contains_key(&tok)
+                            {
+                                self.pending_open_toks.push_back(tok);
+                            }
+                        }
+                    }
+                }
+                QuicEvent::Stream(StreamEvent::Available { dir: Dir::Uni }) => {
+                    self.flush_pending_rate_sync(tid);
+                }
                 QuicEvent::Stream(StreamEvent::Readable { id }) => {
                     self.pump_quic_to_tcp(tid, id);
                 }
                 QuicEvent::Stream(StreamEvent::Writable { id }) => {
                     self.flush_quic_write_for_stream(tid, id);
                 }
-                QuicEvent::Stream(StreamEvent::Stopped { id, .. }) => {
+                QuicEvent::Stream(StreamEvent::Stopped { id, error_code }) => {
+                    // RFC 9000 §3.5 / quinn-proto: 收到服务端 STOP_SENDING 必须立刻回发 RESET_STREAM，
+                    // 否则服务端 recv 槽位永远停留在 final_offset_unknown 状态而无法补充 MAX_STREAMS！
+                    if let Some(ref mut q) = self.tunnels.get_mut(tid).and_then(|t| t.quic.as_mut())
+                    {
+                        let _ = q.conn.send_stream(id).reset(error_code);
+                    }
                     if let Some(&tok) = self.tok_by_stream.get(&(tid, id)) {
                         let mut close_now = false;
                         if let Some(c) = self.tcp_conns.get_mut(&tok) {
@@ -1848,6 +2321,8 @@ impl ProxyClientEngine {
                                 ClientTcpState::Relaying {
                                     pending_to_quic,
                                     q_pos,
+                                    tcp_rx_cache,
+                                    tcp_rx_pos,
                                     pending_to_tcp,
                                     tcp_eof,
                                     quic_eof,
@@ -1855,6 +2330,8 @@ impl ProxyClientEngine {
                                 } => {
                                     pending_to_quic.clear();
                                     *q_pos = 0;
+                                    tcp_rx_cache.clear();
+                                    *tcp_rx_pos = 0;
                                     *tcp_eof = true;
                                     if *quic_eof && pending_to_tcp.is_empty() {
                                         close_now = true;
@@ -1864,7 +2341,7 @@ impl ProxyClientEngine {
                             }
                         }
                         if close_now {
-                            self.close_tcp_conn(tok);
+                            self.close_tcp_conn_clean(tok);
                         }
                     }
                 }
@@ -1877,6 +2354,7 @@ impl ProxyClientEngine {
         if let Some(reason) = lost_reason {
             self.reset_quic_conn(tid, &reason);
         }
+        self.flush_pending_rate_sync(tid);
 
         // 清理超时的 WaitQuicReady 连接（仅在主隧道驱动时执行一次）
         if is_primary {
@@ -1908,19 +2386,29 @@ impl ProxyClientEngine {
         }
 
         // 4) 帧级流水线：严格逐帧排空短尾包后再喂下一帧，共享 sendmmsg tx_batch 填充 Pacer 令牌桶
-        let mut tx_batch = if let Some(t) = self.tunnels.get_mut(tid) {
+        let (mut tx_batch, high_bdp) = if let Some(t) = self.tunnels.get_mut(tid) {
             t.more_tx_pending = false;
-            t.tx_batch.take()
+            (t.tx_batch.take(), t.high_bdp)
         } else {
             return Duration::from_secs(1);
         };
+        let max_rounds = if high_bdp {
+            HIGH_BDP_MAX_VIDEO_FRAME_ROUNDS_PER_PASS
+        } else {
+            MAX_VIDEO_FRAME_ROUNDS_PER_PASS
+        };
+        let max_tx = if high_bdp {
+            HIGH_BDP_MAX_QUIC_TRANSMITS_PER_PASS
+        } else {
+            MAX_QUIC_TRANSMITS_PER_PASS
+        };
         let mut total_emitted = 0usize;
-        for round in 0..MAX_VIDEO_FRAME_ROUNDS_PER_PASS {
+        for round in 0..max_rounds {
             let pumped = self.pump_ready_deferred_tcp_reads(tid, now);
             if round > 0 && !pumped {
                 break;
             }
-            let budget = MAX_QUIC_TRANSMITS_PER_PASS.saturating_sub(total_emitted);
+            let budget = max_tx.saturating_sub(total_emitted);
             if budget == 0 {
                 if let Some(t) = self.tunnels.get_mut(tid) {
                     t.more_tx_pending = true;
@@ -1965,6 +2453,10 @@ impl ProxyClientEngine {
             if let Some(ref mut q) = t.quic {
                 if let Some(tm) = q.conn.poll_timeout() {
                     wait = wait.min(tm.saturating_duration_since(now));
+                }
+                if !(q.established && q.ctrl_negotiated) {
+                    let hs_dl = q.created_at + QUIC_HANDSHAKE_TIMEOUT;
+                    wait = wait.min(hs_dl.saturating_duration_since(now));
                 }
                 if !q.burst_drained {
                     let fuse = q.burst_started_at + Duration::from_millis(120);
@@ -2046,6 +2538,9 @@ impl ProxyClientEngine {
                 } else {
                     batch.clear();
                 }
+            }
+            ClientOuter::Trunk { .. } => {
+                batch.clear();
             }
         }
     }
@@ -2176,6 +2671,29 @@ impl ProxyClientEngine {
                     }
                 }
             }
+            ClientOuter::Trunk { tx, ready } => {
+                if !*ready {
+                    return 0;
+                }
+                while count < max_pkts {
+                    self.tx_scratch.clear();
+                    let Some(t) = q.conn.poll_transmit(now, 1, &mut self.tx_scratch) else {
+                        break;
+                    };
+                    if t.size == 0 {
+                        break;
+                    }
+                    if t.size > 20 {
+                        q.burst_bytes_rem =
+                            q.burst_bytes_rem.saturating_sub(t.size.saturating_sub(12));
+                    }
+                    if t.size > 20 && t.size < full_pkt_thresh {
+                        saw_tail = true;
+                    }
+                    tx(&self.tx_scratch[..t.size], now);
+                    count += 1;
+                }
+            }
         }
         if count >= max_pkts {
             tunnel.more_tx_pending = true;
@@ -2190,6 +2708,116 @@ impl ProxyClientEngine {
         count
     }
 
+    /// 动态双向 Brutal 配额同步：本地立即按服务端上限钳制更新上行 `BrutalRateHandle`，
+    /// 并优先经独立 `Dir::Uni` 单向流（不受 1024 条双向 TCP 流满载影响）向远端 `ProxyServer` 发送 `CtrlRateUpdate`。
+    pub(crate) fn push_dynamic_rate(&mut self, up_bps: u64, down_bps: u64) -> bool {
+        let eff_up = up_bps.max(512_000);
+        let eff_down = down_bps.max(512_000);
+        self.tunnels.primary.up_bps = eff_up;
+        self.tunnels.primary.down_bps = eff_down;
+        let Some(ref mut q) = self.tunnels.primary.quic else {
+            return false;
+        };
+        let clamped_up = q
+            .server_max_up_bps
+            .map_or(eff_up, |cap| eff_up.min(cap))
+            .max(512_000);
+        let up_bytes = (clamped_up / 8).max(super::brutal::MIN_BRUTAL_BYTES_PER_SEC);
+        q.rate_handle.store(up_bytes);
+        if !q.established || !q.ctrl_negotiated {
+            q.pending_rate_sync = Some((eff_up, eff_down));
+            return false;
+        }
+        if let Some(sid) = q.conn.streams().open(Dir::Uni) {
+            let frame = CtrlHello {
+                up_bps: eff_up,
+                down_bps: eff_down,
+            }
+            .encode_rate_update();
+            let wrote = matches!(
+                q.conn.send_stream(sid).write(&frame),
+                Ok(n) if n == frame.len()
+            );
+            if wrote && q.conn.send_stream(sid).finish().is_ok() {
+                q.pending_rate_sync = None;
+                return true;
+            }
+            let _ = q.conn.send_stream(sid).reset(VarInt::from_u32(0));
+        }
+        q.pending_rate_sync = Some((eff_up, eff_down));
+        false
+    }
+
+    pub(crate) fn feed_trunk_rx_owned(&mut self, pkt: Vec<u8>) {
+        if !pkt.is_empty() {
+            self.tunnels.primary.rx_queue.push_back(pkt);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn drive_trunk(
+        &mut self,
+        ready: bool,
+        now: Instant,
+        tx: &mut dyn FnMut(&[u8], Instant),
+    ) -> Duration {
+        self.drive_trunk_with_epoch(ready, 0, now, tx)
+    }
+
+    pub(crate) fn drive_trunk_with_epoch(
+        &mut self,
+        outer_alive: bool,
+        outer_epoch: u64,
+        now: Instant,
+        tx: &mut dyn FnMut(&[u8], Instant),
+    ) -> Duration {
+        let tid = self.tunnels.primary.id;
+        self.sync_outer_for_tunnel(tid, outer_alive, outer_epoch, true);
+        self.drive_tunnel(
+            tid,
+            &mut ClientOuter::Trunk {
+                tx,
+                ready: outer_alive,
+            },
+            now,
+            true,
+        )
+    }
+
+    pub(crate) fn handle_trunk_poll_event(&mut self, ev: &MioEvent, now: Instant) {
+        let tok = ev.token();
+        if tok.0 >= PROXY_CLIENT_TOK_BASE && tok.0 < usize::MAX - 5 {
+            self.handle_local_event(ev, now);
+        }
+    }
+
+    pub(crate) fn is_trunk_ready(&self) -> bool {
+        self.is_primary_ready()
+    }
+
+    pub(crate) fn on_trunk_circuit_down(&mut self, reason: &str) {
+        let tid = self.tunnels.primary.id;
+        self.reset_quic_conn(tid, reason);
+    }
+
+    pub(crate) fn gc_trunk_timers(&mut self, now: Instant) {
+        self.udp_reassembler.gc(now);
+    }
+
+    pub(crate) fn shutdown_trunk(&mut self) {
+        self.shutdown_all();
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn primary_up_rate_bytes_per_sec(&self) -> Option<u64> {
+        self.tunnels
+            .primary
+            .quic
+            .as_ref()
+            .map(|q| q.rate_handle.load())
+    }
+
     fn shutdown_all(&mut self) {
         if let Some(mut l) = self.socks_listener.take() {
             let _ = self.poll.registry().deregister(&mut l);
@@ -2200,6 +2828,15 @@ impl ProxyClientEngine {
         let all_toks: Vec<Token> = self.tcp_conns.keys().copied().collect();
         for tok in all_toks {
             self.close_tcp_conn(tok);
+        }
+        let primary_tid = self.tunnels.primary.id;
+        self.reset_quic_conn(primary_tid, "shutdown");
+        if let Some(sb_tid) = self.tunnels.standby.as_ref().map(|s| s.id) {
+            self.reset_quic_conn(sb_tid, "shutdown");
+        }
+        let drain_tids: Vec<u64> = self.tunnels.draining.iter().map(|d| d.id).collect();
+        for d_tid in drain_tids {
+            self.reset_quic_conn(d_tid, "shutdown");
         }
         for (_, mut sess) in self.udp_sessions.drain() {
             let _ = self.poll.registry().deregister(&mut sess.sock);
@@ -2215,6 +2852,7 @@ struct StandbyOuter {
     target_addr: SocketAddr,
     up_bps: u64,
     down_bps: u64,
+    high_bdp: bool,
 }
 
 struct DrainingOuter {
@@ -2319,6 +2957,7 @@ fn trigger_proxy_client_hot_switch(
 
     let new_up = hot.up_bps.unwrap_or_else(|| engine.primary_up_bps());
     let new_down = hot.down_bps.unwrap_or_else(|| engine.primary_down_bps());
+    let new_high_bdp = hot.high_bdp.unwrap_or_else(|| engine.primary_high_bdp());
 
     let unchanged = new_cfg.server_addr == base.server_addr
         && new_cfg.psk == base.psk
@@ -2330,7 +2969,8 @@ fn trigger_proxy_client_hot_switch(
         && new_cfg.lane_hunt.max_rounds == base.lane_hunt.max_rounds
         && new_cfg.rotate_interval_secs == base.rotate_interval_secs
         && new_up == engine.primary_up_bps()
-        && new_down == engine.primary_down_bps();
+        && new_down == engine.primary_down_bps()
+        && new_high_bdp == engine.primary_high_bdp();
     if unchanged {
         log("proxy-client", "HOT-SWITCH config unchanged (no-op)");
         return;
@@ -2377,7 +3017,14 @@ fn trigger_proxy_client_hot_switch(
         tunnel_key,
         token_slot,
     );
-    let sb_tid = engine.start_standby(target_addr, wan_mtu, udp_batch, new_up, new_down);
+    let sb_tid = engine.start_standby(
+        target_addr,
+        wan_mtu,
+        new_high_bdp,
+        udp_batch,
+        new_up,
+        new_down,
+    );
     let dur = Duration::from_secs(if timeout_secs == 0 {
         DEFAULT_HOT_SWITCH_TIMEOUT_SECS
     } else {
@@ -2390,15 +3037,17 @@ fn trigger_proxy_client_hot_switch(
         target_addr,
         up_bps: new_up,
         down_bps: new_down,
+        high_bdp: new_high_bdp,
     });
     log(
         "proxy-client",
         &format!(
-            "HOT-SWITCH pre-warming standby#{} -> {} (up={:.0}Mbps down={:.0}Mbps timeout={}s)",
+            "HOT-SWITCH pre-warming standby#{} -> {} (up={:.0}Mbps down={:.0}Mbps high_bdp={} timeout={}s)",
             sb_tid,
             target_addr,
             new_up as f64 / 1e6,
             new_down as f64 / 1e6,
+            if new_high_bdp { "on" } else { "off" },
             dur.as_secs()
         ),
     );
@@ -2426,7 +3075,15 @@ fn socks5_reply(rep: u8, bind: Option<SocketAddr>) -> Vec<u8> {
 }
 
 /// 启动内嵌类 Hy2 代理客户端（`webrtc-cloak proxy --client`）。
-pub fn run_proxy_client(mut cfg: ProxyClientConfig) -> std::io::Result<()> {
+pub fn run_proxy_client(cfg: ProxyClientConfig) -> std::io::Result<()> {
+    run_proxy_client_with_ready(cfg, None)
+}
+
+/// 启动内嵌代理客户端，并在端到端 STUN + DTLS 1.3 + QUIC + CtrlHello 真正协商就绪时置位 `ready_signal`。
+pub fn run_proxy_client_with_ready(
+    mut cfg: ProxyClientConfig,
+    ready_signal: Option<Arc<AtomicBool>>,
+) -> std::io::Result<()> {
     let quiet = cfg.client.quiet;
     let stop = cfg.client.stop.clone();
     let hot_config_path = cfg.hot_config_path.clone();
@@ -2475,8 +3132,19 @@ pub fn run_proxy_client(mut cfg: ProxyClientConfig) -> std::io::Result<()> {
             .map(|f| format!("{}->{}", f.listen, f.target))
             .collect();
         let hot_desc = hot_config_path.as_deref().unwrap_or("off");
+        let w = engine.primary_quic_windows();
+        let hbdp_desc = if engine.primary_high_bdp() {
+            format!(
+                "on(win={}/{}/{}MiB)",
+                w.stream_recv_window / (1024 * 1024),
+                w.conn_send_window / (1024 * 1024),
+                w.conn_recv_window / (1024 * 1024)
+            )
+        } else {
+            "off".to_string()
+        };
         println!(
-            "[proxy-client] CPU arch={} hw_accel=[{}] recommended={} server={} socks5={} tcp_fwds=[{}] brutal={:.0}/{:.0}Mbps inner_mtu={} dtls=dimpl-{} udp_batch={} hot_config={}",
+            "[proxy-client] CPU arch={} hw_accel=[{}] recommended={} server={} socks5={} tcp_fwds=[{}] brutal={:.0}/{:.0}Mbps inner_mtu={} high_bdp={} dtls=dimpl-{} udp_batch={} hot_config={}",
             cpu.arch,
             cpu.features.join(", "),
             cpu.recommended.name(),
@@ -2486,6 +3154,7 @@ pub fn run_proxy_client(mut cfg: ProxyClientConfig) -> std::io::Result<()> {
             cfg.up_bps as f64 / 1e6,
             cfg.down_bps as f64 / 1e6,
             engine.primary_inner_mtu(),
+            hbdp_desc,
             cfg.client.dtls_min_version.as_str(),
             format_udp_batch_mode(cfg.client.udp_batch),
             hot_desc,
@@ -2544,7 +3213,8 @@ pub fn run_proxy_client(mut cfg: ProxyClientConfig) -> std::io::Result<()> {
         let (w_outer, mut p_promoted, mut p_ready) = primary_client.process_timers_relay(now);
         engine.sync_outer_for_tunnel(
             primary_tid,
-            primary_client.ready_upstream_tok(tunnel_key).is_some(),
+            primary_client.has_live_or_migrating_tunnel(tunnel_key),
+            primary_client.non_mbb_epoch(),
             true,
         );
         let w_inner = engine.drive_tunnel(
@@ -2556,6 +3226,12 @@ pub fn run_proxy_client(mut cfg: ProxyClientConfig) -> std::io::Result<()> {
             now,
             true,
         );
+        if let Some(ref sig) = ready_signal {
+            let ready = engine.is_primary_ready();
+            if sig.load(std::sync::atomic::Ordering::Relaxed) != ready {
+                sig.store(ready, std::sync::atomic::Ordering::Release);
+            }
+        }
         let mut wait = w_outer.min(w_inner);
 
         // 2) 驱动 Make-Before-Break 预热备隧道，并判定就绪原子切流或超时自动回滚
@@ -2604,11 +3280,12 @@ pub fn run_proxy_client(mut cfg: ProxyClientConfig) -> std::io::Result<()> {
                     log(
                         "proxy-client",
                         &format!(
-                            "HOT-SWITCH PROMOTED tunnel#{} -> {} (up={:.0}Mbps down={:.0}Mbps, draining_old_streams={})",
+                            "HOT-SWITCH PROMOTED tunnel#{} -> {} (up={:.0}Mbps down={:.0}Mbps high_bdp={}, draining_old_streams={})",
                             sb.tid,
                             sb.target_addr,
                             sb.up_bps as f64 / 1e6,
                             sb.down_bps as f64 / 1e6,
+                            if sb.high_bdp { "on" } else { "off" },
                             remaining
                         ),
                     );
@@ -2639,7 +3316,8 @@ pub fn run_proxy_client(mut cfg: ProxyClientConfig) -> std::io::Result<()> {
             let (wd_out, dp, dr) = d.client.process_timers_relay(now);
             engine.sync_outer_for_tunnel(
                 d.tid,
-                d.client.ready_upstream_tok(tunnel_key).is_some(),
+                d.client.has_live_or_migrating_tunnel(tunnel_key),
+                d.client.non_mbb_epoch(),
                 false,
             );
             let wd_in = engine.drive_tunnel(
@@ -2791,7 +3469,8 @@ pub fn run_proxy_client(mut cfg: ProxyClientConfig) -> std::io::Result<()> {
         primary_client.process_post_events_relay(now, p_ready, p_promoted, p_reconnects);
         engine.sync_outer_for_tunnel(
             primary_tid,
-            primary_client.ready_upstream_tok(tunnel_key).is_some(),
+            primary_client.has_live_or_migrating_tunnel(tunnel_key),
+            primary_client.non_mbb_epoch(),
             true,
         );
         primary_client.ensure_persistent_tunnel(tunnel_key, Instant::now());
@@ -2928,8 +3607,19 @@ pub fn run_proxy_client_reverse(mut cfg: ReverseProxyClientConfig) -> std::io::R
             .iter()
             .map(|f| format!("{}->{}", f.listen, f.target))
             .collect();
+        let w = engine.primary_quic_windows();
+        let hbdp_desc = if engine.primary_high_bdp() {
+            format!(
+                "on(win={}/{}/{}MiB)",
+                w.stream_recv_window / (1024 * 1024),
+                w.conn_send_window / (1024 * 1024),
+                w.conn_recv_window / (1024 * 1024)
+            )
+        } else {
+            "off".to_string()
+        };
         println!(
-            "[proxy-rev-client] CPU arch={} hw_accel=[{}] recommended={} listen={} socks5={} tcp_fwds=[{}] brutal={:.0}/{:.0}Mbps inner_mtu={} dtls=dimpl-{} udp_batch={}",
+            "[proxy-rev-client] CPU arch={} hw_accel=[{}] recommended={} listen={} socks5={} tcp_fwds=[{}] brutal={:.0}/{:.0}Mbps inner_mtu={} high_bdp={} dtls=dimpl-{} udp_batch={}",
             cpu.arch,
             cpu.features.join(", "),
             cpu.recommended.name(),
@@ -2939,6 +3629,7 @@ pub fn run_proxy_client_reverse(mut cfg: ReverseProxyClientConfig) -> std::io::R
             cfg.up_bps as f64 / 1e6,
             cfg.down_bps as f64 / 1e6,
             engine.primary_inner_mtu(),
+            hbdp_desc,
             cfg.server.dtls_min_version.as_str(),
             format_udp_batch_mode(cfg.server.udp_batch),
         );

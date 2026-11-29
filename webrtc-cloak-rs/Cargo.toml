@@ -1,6 +1,6 @@
 [package]
 name = "webrtc-cloak"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 license = "MIT"
 description = "Pure-Rust RFC 7983 WebRTC (ICE STUN + DTLS 1.3/1.2 + Dual-SSRC SRTP/SRTCP) UDP encapsulation research prototype"
@@ -19,7 +19,7 @@ dimpl = { version = "0.9.0", default-features = false, features = ["rust-crypto"
 getrandom = "0.4"
 hmac = "0.13"
 mio = { version = "1.0", features = ["os-poll", "net", "os-ext"] }
-p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "alloc"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh", "pkcs8", "alloc"] }
 pico-args = "0.5"
 poly1305 = "0.9"
 polyval = "0.7"
@@ -78,6 +78,7 @@ opt-level = 3
 dimpl = { path = "patches/dimpl" }
 poly1305 = { path = "patches/poly1305" }
 polyval = { path = "patches/polyval" }
+quinn-proto = { path = "patches/quinn-proto" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(chacha20_avx512)'] }
