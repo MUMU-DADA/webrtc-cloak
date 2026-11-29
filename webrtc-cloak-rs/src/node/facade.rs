@@ -672,18 +672,14 @@ fn refresh_pair_interests(poll: &Poll, pair: &mut BridgePair) -> bool {
             });
         }
     }
-    if !sync_stream_interest(
+    !sync_stream_interest(
         poll,
         &mut pair.backend,
         pair.backend_tok,
         &mut pair.backend_interest,
         b_int,
         &mut pair.backend_read_paused,
-    ) {
-        return true;
-    }
-
-    false
+    )
 }
 
 /// 同步单侧 `TcpStream` 的边缘触发监听掩码：
