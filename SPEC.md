@@ -1,8 +1,8 @@
-# WebRTC-Cloak Protocol Specification (`V4.0` / `v0.9.0`)
+# WebRTC-Cloak Protocol Specification (`V4.0` / `v0.9.1`)
 
 This document specifies the wire format, cryptographic schedule, state machine, operating topologies, embedded proxy architecture, unified multi-channel single-trunk MPLS node daemon, colored zero-decrypt passthrough & `SIGHUP` hot-switch semantics, SIMD dispatch invariants, and security boundaries of `webrtc-cloak-rs`.
 
-> **Wire Compatibility Note (`v0.9.0`)**: Core transport and proxy modes (`client`, `server`, `relay`, `reverse`, `proxy`, `selftest`) in `v0.9.0` are **100% wire-compatible with `v0.7.0`, `v0.7.1`, and `v0.8.0`** (vendored `quinn-proto` sends `1024B` `Initial` packets and automatically falls back to `1200B` on PTO `pto_count > 0`, while clients validate `0x0101` STUN replies against both endpoint-scoped and session-migration keys) and can be upgraded seamlessly node-by-node. Relative to `v0.6.x`, upgrades to `v0.7+` require updating both endpoints together.
+> **Wire Compatibility Note (`v0.9.1`)**: All transport, proxy, and trunk node modes (`client`, `server`, `relay`, `reverse`, `proxy`, `node`, `selftest`) in `v0.9.1` are **100% wire-compatible with `v0.7.0`, `v0.7.1`, `v0.8.0`, and `v0.9.0`** (vendored `quinn-proto` sends `1024B` `Initial` packets and automatically falls back to `1200B` on PTO `pto_count > 0`, while clients validate `0x0101` STUN replies against both endpoint-scoped and session-migration keys) and can be upgraded seamlessly node-by-node. Relative to `v0.6.x`, upgrades to `v0.7+` require updating both endpoints together.
 
 ---
 
@@ -198,17 +198,17 @@ iv[8..12] = ext_seq[31:0]
   - **In-Process Make-Before-Break Hot-Switch (`proxy --client --hot-config <PATH>`, `v0.8.0`)**: On `SIGHUP`, keeps local SOCKS5 and `--tcp-forward` listeners open continuously, spawns a standby `(ClientWorker, QuicTunnel)` in an isolated 1M-token slot (`CLIENT_TOK_SLOT_STRIDE`), and waits up to `--hot-switch-timeout` (default `12s`) for end-to-end outer DTLS 1.3 + inner QUIC `CtrlHello` readiness. Upon readiness, atomically promotes standby to primary for all new TCP/UDP streams while moving the previous tunnel into a draining pool (up to 60s grace) so in-flight TCP streams complete with zero drops; on timeout or invalid config, automatically aborts and rolls back with zero disruption to live traffic.
   - **High-BDP Mode (`--proxy-high-bdp`, `v0.9.0`)**: Dynamically scales inner QUIC per-stream/connection receive & send windows up to `6 / 64 / 96 MiB` with `64 KiB` user-space read-ahead framing, `180ms` post-idle Brutal startup ramp, deterministic QUIC stateless reset, and an 8-byte PN/key-generation integrity tag in No-op inner QUIC mode.
 
-### 7.5 Unified Multi-Channel Node Daemon (`node` / `ctl`) & Single-Trunk MPLS Multiplexing (`v0.9.0`)
+### 7.5 Unified Multi-Channel Node Daemon (`node` / `ctl`) & Single-Trunk MPLS Multiplexing (`v0.9.0`–`v0.9.1`)
 - **Declarative Node Daemon & `0-RST` `LocalProxyFacade`**:
   - `webrtc-cloak node -c <NODE.CONF>` orchestrates `Edge` and `Relay` roles from a single static configuration with strict anti-SSRF endpoint validation, controlled via Unix domain socket (`webrtc-cloak ctl <keygen|status|switch|rollback>`).
   - Client channels (`[channels.<id>]`) bind permanent local mixed listeners (`LocalProxyFacade`) that never close across profile switches or rollbacks, draining existing TCP/SOCKS5 connections cleanly (`0 RST`) while routing new connections to the active generation.
   - Relay channels automatically multiplex onto a single shared UDP listening port via `RelayBarrierBus` and colored STUN slot routing.
 - **Single Cross-Border Trunk, `0xFFFB` MPLS Switching & End-to-End `A2-Lite` PFS**:
   - `TrunkIngressHub` consolidates multiple concurrent proxy circuits (`SOCKS5` and `tcp_forwards`) over **strictly one** outer WebRTC-Cloak session per upstream relay anchor.
-  - `TrunkRelay` (`TrunkSwitch`) performs $O(1)$ label-swap forwarding (`LabelRoute`: `LocalExit`, `Forward` to next-hop relay/exit, or `Reverse` to NAT-behind `TrunkExitReverse` auto-rehoming peers) and pushes instant `TRUNK_OP_CIRCUIT_DOWN` notifications on upstream loss.
+  - `TrunkRelay` (`TrunkSwitch`) performs $O(1)$ label-swap forwarding (`LabelRoute`: `LocalExit`, `Forward` to next-hop relay/exit, or `Reverse` to NAT-behind `TrunkExitReverse` auto-rehoming peers) and pushes instant `TRUNK_OP_CIRCUIT_DOWN` notifications on upstream loss; in `v0.9.1`, `LabelSwitchTable` `&str` borrowing, nested return-route maps, target-indexed `ForwardDownlinkCollector`, and bounded `TRUNK_PKT_POOL_CAP = 512` `Vec<u8>` buffer pooling eliminate per-packet heap allocations, paired with 64-slot `LocalExit` `sendmmsg` batch coalescing, atomic `mio::Waker` (`eventfd`) deduplication, and zero-wait `FineTimer` fast paths (`0.00%` wire packet-length or IAT change).
   - Each circuit negotiates end-to-end **`A2-Lite` PFS** (`P-256` static-ephemeral mutual authentication + `HKDF-SHA256` symmetric QUIC AEAD, `AES-128-GCM` / `ChaCha20-Poly1305`) directly between `TrunkIngress` and the final `TrunkExit`, keeping intermediate relays cryptographically blind to inner payloads while coordinating bidirectional Brutal fairness via water-filling VIP (`< 300B`) + DRR scheduling and in-band `CtrlRateUpdate`.
 - **Overseas Zero-Crypto `PlainMPLS` (`OVERSEAS ↔ OVERSEAS` Only)**:
-  - Non-censored inter-relay / relay-to-exit legs may enable `plain_mpls = true`, framing packets in the RFC 7983 `64..=127` unallocated first-byte range (`PLAIN_MPLS_HDR_LEN` with constant-time 16B `BLAKE2s`/SHA256-derived authentication token) to eliminate redundant outer DTLS/SRTP encryption while keeping end-to-end `A2-Lite` QUIC AEAD intact. `NodeConfig::parse` hard-rejects `plain_mpls` on any `zone = "cn"` node or `trunk_ingress` profile.
+  - Non-censored inter-relay / relay-to-exit legs may enable `plain_mpls = true`, framing packets in the RFC 7983 `64..=127` unallocated first-byte range (`PLAIN_MPLS_HDR_LEN` with constant-time 16B `BLAKE2s`/SHA256-derived authentication token) via zero-copy slice receive fast paths (`v0.9.1`) to eliminate redundant outer DTLS/SRTP encryption while keeping end-to-end `A2-Lite` QUIC AEAD intact. `NodeConfig::parse` hard-rejects `plain_mpls` on any `zone = "cn"` node or `trunk_ingress` profile.
 
 ---
 
