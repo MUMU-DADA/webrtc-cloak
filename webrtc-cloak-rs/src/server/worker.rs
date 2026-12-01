@@ -979,10 +979,10 @@ impl ServerWorker {
         Some((wn, sess.peer_addr))
     }
 
-    /// 同会话 `tok` 热路径批量加密封装并经 `sendmmsg` 刷出：
-    /// 单次查表锁定会话 cipher / Plain MPLS 状态，消除逐包哈希查表、`clock_gettime` 与重复统计更新。
-    #[cfg(feature = "embedded-proxy")]
-    pub(crate) fn send_reverse_batch_for_tok<'a, I>(
+    /// 同会话 `tok` 热路径批量加密封装并追加进 `batch`（仅在满 64 包槽位时自动触发 `sendmmsg` 刷出，
+    /// 未满槽位保留在 `batch` 中供跨微批次合并，由调用方排空通道后统一调用 `flush_reverse_data_batch`）。
+    /// 返回本次因槽位已满而提前刷出的包数。
+    pub(crate) fn enqueue_reverse_batch_for_tok<'a, I>(
         &mut self,
         tok: Token,
         pkts: I,
@@ -996,16 +996,16 @@ impl ServerWorker {
             (self.plain_mpls_token, self.plain_sessions.get_mut(&tok))
         {
             let peer_addr = ps.peer_addr;
-            let mut total_pkts = 0usize;
-            let mut total_bytes = 0u64;
+            let mut flushed_pkts = 0usize;
+            let mut flushed_bytes = 0u64;
             for (flow_id, plaintext) in pkts {
                 if plaintext.is_empty() || plaintext.len() > MAX_INNER_UDP_LEN {
                     continue;
                 }
                 if batch.is_full() {
                     let (sp, sb) = batch.flush_to(&self.listen_sock);
-                    total_pkts += sp;
-                    total_bytes += sb;
+                    flushed_pkts += sp;
+                    flushed_bytes += sb;
                 }
                 if let Some(slot) = batch.next_slot_mut() {
                     if let Some(wn) = encode_plain_mpls_into(
@@ -1019,16 +1019,11 @@ impl ServerWorker {
                     }
                 }
             }
-            if !batch.is_empty() {
-                let (sp, sb) = batch.flush_to(&self.listen_sock);
-                total_pkts += sp;
-                total_bytes += sb;
+            if flushed_pkts > 0 {
+                ps.tx_pkts += flushed_pkts as u64;
+                ps.tx_bytes += flushed_bytes;
             }
-            if total_pkts > 0 {
-                ps.tx_pkts += total_pkts as u64;
-                ps.tx_bytes += total_bytes;
-            }
-            return total_pkts;
+            return flushed_pkts;
         }
 
         let Some(sess) = self.sessions_by_token.get_mut(&tok) else {
@@ -1042,8 +1037,8 @@ impl ServerWorker {
         };
         sess.last_data_active = now;
         let peer_addr = sess.peer_addr;
-        let mut total_pkts = 0usize;
-        let mut total_bytes = 0u64;
+        let mut flushed_pkts = 0usize;
+        let mut flushed_bytes = 0u64;
 
         for (flow_id, plaintext) in pkts {
             if plaintext.is_empty() || plaintext.len() > MAX_INNER_UDP_LEN {
@@ -1051,8 +1046,8 @@ impl ServerWorker {
             }
             if batch.is_full() {
                 let (sp, sb) = batch.flush_to(&self.listen_sock);
-                total_pkts += sp;
-                total_bytes += sb;
+                flushed_pkts += sp;
+                flushed_bytes += sb;
             }
             if let Some(slot) = batch.next_slot_mut() {
                 if let Some(wn) = cipher.wrap_reverse_data_into_at(flow_id, plaintext, slot, now) {
@@ -1061,16 +1056,30 @@ impl ServerWorker {
                 }
             }
         }
-        if !batch.is_empty() {
-            let (sp, sb) = batch.flush_to(&self.listen_sock);
-            total_pkts += sp;
-            total_bytes += sb;
+        if flushed_pkts > 0 {
+            sess.tx_pkts += flushed_pkts as u64;
+            sess.tx_bytes += flushed_bytes;
+            record_server_media_bytes(sess, now, flushed_bytes);
         }
-        if total_pkts > 0 {
-            sess.tx_pkts += total_pkts as u64;
-            sess.tx_bytes += total_bytes;
-            record_server_media_bytes(sess, now, total_bytes);
-        }
+        flushed_pkts
+    }
+
+    /// 同会话 `tok` 热路径批量加密封装并经 `sendmmsg` 立即刷出：
+    /// 单次查表锁定会话 cipher / Plain MPLS 状态，消除逐包哈希查表、`clock_gettime` 与重复统计更新。
+    #[cfg(feature = "embedded-proxy")]
+    #[allow(dead_code)]
+    pub(crate) fn send_reverse_batch_for_tok<'a, I>(
+        &mut self,
+        tok: Token,
+        pkts: I,
+        batch: &mut UdpSendBatch,
+        now: Instant,
+    ) -> usize
+    where
+        I: IntoIterator<Item = (u32, &'a [u8])>,
+    {
+        let mut total_pkts = self.enqueue_reverse_batch_for_tok(tok, pkts, batch, now);
+        total_pkts += self.flush_reverse_data_batch(batch, tok, now);
         total_pkts
     }
 
@@ -1212,6 +1221,7 @@ impl ServerWorker {
         false
     }
 
+    #[allow(dead_code)]
     pub(crate) fn active_ready_tokens(&self) -> Vec<Token> {
         let mut out: Vec<Token> = self
             .sessions_by_token
@@ -1223,7 +1233,15 @@ impl ServerWorker {
         out
     }
 
-    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn is_token_ready(&self, tok: Token) -> bool {
+        self.plain_sessions.contains_key(&tok)
+            || self
+                .sessions_by_token
+                .get(&tok)
+                .is_some_and(|s| s.state == ServerState::Ready)
+    }
+
     pub(crate) fn active_session_count(&self) -> usize {
         self.sessions_by_token
             .values()

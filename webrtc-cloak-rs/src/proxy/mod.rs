@@ -92,7 +92,12 @@ impl FineTimer {
         events: &mut Events,
         wait: Duration,
     ) -> std::io::Result<()> {
-        if self.fd >= 0 && wait > Duration::ZERO && wait <= Duration::from_millis(20) {
+        if wait == Duration::ZERO {
+            // 零等待轮询快路径：跳过冗余的 timerfd_settime 撤表/重设表系统调用；
+            // 若上一轮短定时器仍处于 armed，下一轮 Pacer 会直接覆写或在进入 >20ms 休眠时干净撤表。
+            return poll.poll(events, Some(Duration::ZERO));
+        }
+        if self.fd >= 0 && wait <= Duration::from_millis(20) {
             let mut spec: libc::itimerspec = unsafe { std::mem::zeroed() };
             spec.it_value.tv_sec = wait.as_secs() as _;
             spec.it_value.tv_nsec = wait.subsec_nanos().max(1_000) as _;

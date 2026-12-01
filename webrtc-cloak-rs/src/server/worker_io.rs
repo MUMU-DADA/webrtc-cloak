@@ -69,6 +69,7 @@ enum PendingUplink {
         peer_flow: SocketAddr,
     },
     ReverseEntry(Token),
+    Trunk,
     #[cfg(feature = "embedded-proxy")]
     ProxyServer {
         flow_addr: SocketAddr,
@@ -193,6 +194,9 @@ fn flush_server_uplink_batch(
                         record_server_media_bytes(sess, now, sent_bytes);
                     }
                 }
+            }
+            PendingUplink::Trunk => {
+                tx_batch.clear();
             }
             #[cfg(feature = "embedded-proxy")]
             PendingUplink::ProxyServer { .. } | PendingUplink::ProxyClient => {
@@ -354,6 +358,9 @@ impl ServerWorker {
                         let fast_target = self.sessions_by_token.get(&tok).and_then(|s| {
                             if s.state != ServerState::Ready {
                                 return None;
+                            }
+                            if matches!(hook, Some(ServerHook::Trunk(_))) {
+                                return Some(PendingUplink::Trunk);
                             }
                             match s.backend {
                                 BackendPipe::Owned(_) => Some(PendingUplink::BackendOwned(tok)),
@@ -763,6 +770,28 @@ impl ServerWorker {
                                         }
                                     }
                                 }
+                                PendingUplink::Trunk => {
+                                    process_ready_srtp(
+                                        self.worker_id,
+                                        tok,
+                                        peer_addr,
+                                        pkt,
+                                        &mut self.sessions_by_token,
+                                        &mut self.token_by_peer,
+                                        &mut self.token_by_ufrag,
+                                        &mut self.local_mig_pending,
+                                        &self.poll,
+                                        &mut self.relay,
+                                        &mut hook,
+                                        &self.listen_sock,
+                                        &self.cfg,
+                                        &self.registry,
+                                        self.telemetry.as_ref(),
+                                        &mut self.wbuf,
+                                        now,
+                                        &mut self.audit,
+                                    );
+                                }
                                 #[cfg(feature = "embedded-proxy")]
                                 PendingUplink::ProxyClient => {
                                     let frame = {
@@ -825,6 +854,26 @@ impl ServerWorker {
                     }
                 }
 
+                if let Some(expected_token) = self.plain_mpls_token {
+                    if is_plain_mpls_magic(pkt) {
+                        flush_server_uplink_batch(
+                            &mut pending_uplink,
+                            &mut tx_batch,
+                            &mut self.sessions_by_token,
+                            &mut hook,
+                            now,
+                        );
+                        self.handle_plain_mpls_slice(
+                            pkt,
+                            peer_addr,
+                            expected_token,
+                            now,
+                            &mut hook,
+                        );
+                        continue;
+                    }
+                }
+
                 // 慢路径（STUN / DTLS / SRTCP / 首包建后端 / 迁移 / 交接）：先按序刷新数据批再复用既有状态机
                 flush_server_uplink_batch(
                     &mut pending_uplink,
@@ -882,7 +931,44 @@ impl ServerWorker {
         now: Instant,
         hook: &mut Option<ServerHook<'_>>,
     ) {
-        if decode_plain_mpls_frame(&self.rbuf[..n], &expected_token).is_none() {
+        let existing_tok = self.plain_tok_by_peer.get(&peer_addr).copied();
+        if existing_tok.is_none()
+            && self.sessions_by_token.len() + self.plain_sessions.len() >= self.cfg.max_sessions
+        {
+            if decode_plain_mpls_frame(&self.rbuf[..n], &expected_token).is_none() {
+                self.unauth_drops += 1;
+                return;
+            }
+            self.gc_expired_plain_sessions(now);
+            if self.sessions_by_token.len() + self.plain_sessions.len() >= self.cfg.max_sessions {
+                return;
+            }
+        }
+        // 单包回退路径（仅 udp_batch=0 时触发）：栈上或小缓冲拷贝解除 self.rbuf 借用后走统一零重复解码逻辑
+        let mut stack_buf = [0u8; 2048];
+        if n <= stack_buf.len() {
+            stack_buf[..n].copy_from_slice(&self.rbuf[..n]);
+            self.handle_plain_mpls_slice(&stack_buf[..n], peer_addr, expected_token, now, hook);
+        } else {
+            let tmp = self.rbuf[..n].to_vec();
+            self.handle_plain_mpls_slice(&tmp, peer_addr, expected_token, now, hook);
+        }
+    }
+
+    fn handle_plain_mpls_slice(
+        &mut self,
+        pkt: &[u8],
+        peer_addr: SocketAddr,
+        expected_token: [u8; PLAIN_MPLS_TOKEN_LEN],
+        now: Instant,
+        hook: &mut Option<ServerHook<'_>>,
+    ) {
+        let Some(frame) = decode_plain_mpls_frame(pkt, &expected_token) else {
+            self.unauth_drops += 1;
+            return;
+        };
+        if matches!(frame, PlainMplsFrame::Ctrl { .. }) {
+            // 严禁接受无 HMAC/防重放签名的裸控制帧
             self.unauth_drops += 1;
             return;
         }
@@ -894,15 +980,6 @@ impl ServerWorker {
             if self.sessions_by_token.len() + self.plain_sessions.len() >= self.cfg.max_sessions {
                 return;
             }
-        }
-        let Some(frame) = decode_plain_mpls_frame(&self.rbuf[..n], &expected_token) else {
-            self.unauth_drops += 1;
-            return;
-        };
-        if matches!(frame, PlainMplsFrame::Ctrl { .. }) {
-            // 严禁接受无 HMAC/防重放签名的裸控制帧
-            self.unauth_drops += 1;
-            return;
         }
 
         let mut verified_ctrl_payload: Option<Vec<u8>> = None;

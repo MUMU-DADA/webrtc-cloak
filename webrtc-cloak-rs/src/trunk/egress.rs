@@ -219,6 +219,7 @@ pub(super) struct RunningExitCircuit {
     pub(super) tx: mpsc::Sender<ExitCircuitInbound>,
     pub(super) recycle_tx: mpsc::Sender<Vec<Vec<u8>>>,
     pub(super) waker: Arc<Waker>,
+    in_wake_pending: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     #[cfg(test)]
     pub(super) last_down_rate_bps: Arc<AtomicU64>,
@@ -226,6 +227,13 @@ pub(super) struct RunningExitCircuit {
 }
 
 impl RunningExitCircuit {
+    #[inline]
+    pub(super) fn wake_if_needed(&self) {
+        if !self.in_wake_pending.swap(true, Ordering::AcqRel) {
+            let _ = self.waker.wake();
+        }
+    }
+
     pub(super) fn shutdown(mut self) {
         self.stop.store(true, Ordering::Release);
         let _ = self.tx.send(ExitCircuitInbound::Shutdown);
@@ -287,6 +295,7 @@ pub(super) fn flow_addr_for_label(label: u32) -> SocketAddr {
     SocketAddr::new(IpAddr::V6(ip), 1)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_exit_circuit_thread(
     spec: TrunkExitCircuitSpec,
     outer_addr: SocketAddr,
@@ -294,10 +303,13 @@ pub(super) fn spawn_exit_circuit_thread(
     wan_mtu: usize,
     out_tx: mpsc::Sender<Vec<ExitCircuitOutbound>>,
     parent_waker: Arc<Waker>,
+    parent_wake_pending: Arc<AtomicBool>,
     metrics: Option<Arc<TrunkExitMetrics>>,
 ) -> std::io::Result<RunningExitCircuit> {
     let (in_tx, in_rx) = mpsc::channel::<ExitCircuitInbound>();
     let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<Vec<u8>>>();
+    let in_wake_pending = Arc::new(AtomicBool::new(false));
+    let in_wake_pending_c = Arc::clone(&in_wake_pending);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = Arc::clone(&stop);
     let label = spec.label;
@@ -373,6 +385,7 @@ pub(super) fn spawn_exit_circuit_thread(
             let mut free_bufs: Vec<Vec<u8>> = Vec::with_capacity(MAX_EXIT_PKT_POOL);
 
             while !stop_c.load(Ordering::Acquire) {
+                in_wake_pending_c.store(false, Ordering::Release);
                 let mut should_exit = false;
                 while let Ok(msg) = in_rx.try_recv() {
                     match msg {
@@ -414,8 +427,10 @@ pub(super) fn spawn_exit_circuit_thread(
                     buf.extend_from_slice(pkt);
                     out_batch.push(ExitCircuitOutbound { label, pkt: buf });
                 });
-                if !out_batch.is_empty() {
-                    let _ = out_tx.send(out_batch);
+                if !out_batch.is_empty()
+                    && out_tx.send(out_batch).is_ok()
+                    && !parent_wake_pending.swap(true, Ordering::AcqRel)
+                {
                     let _ = parent_waker.wake();
                 }
 
@@ -468,6 +483,7 @@ pub(super) fn spawn_exit_circuit_thread(
         tx: in_tx,
         recycle_tx,
         waker,
+        in_wake_pending,
         stop,
         #[cfg(test)]
         last_down_rate_bps: rate_obs,
@@ -545,6 +561,7 @@ pub fn run_trunk_exit_forward(
     server.set_plain_mpls_enabled(cfg.plain_mpls_ingress);
 
     let (out_tx, out_rx) = mpsc::channel::<Vec<ExitCircuitOutbound>>();
+    let out_wake_pending = Arc::new(AtomicBool::new(false));
     let exit_handle = cfg.exit_handle.clone();
     if let Some(ref eh) = exit_handle {
         eh.attach_waker(Arc::clone(&waker));
@@ -559,6 +576,7 @@ pub fn run_trunk_exit_forward(
             cfg.server.wan_mtu,
             out_tx.clone(),
             Arc::clone(&waker),
+            Arc::clone(&out_wake_pending),
             metrics.clone(),
         )?;
         circuits.insert(label, rc);
@@ -573,26 +591,46 @@ pub fn run_trunk_exit_forward(
     let mut tx_batch = UdpSendBatch::new(64, worker_udp_write_buf_len(cfg.server.wan_mtu));
 
     let drain_out_batched = |out_rx: &mpsc::Receiver<Vec<ExitCircuitOutbound>>,
+                             out_wake_pending: &AtomicBool,
                              circuits: &BTreeMap<u32, RunningExitCircuit>,
                              tok_by_label: &std::collections::HashMap<u32, Token>,
                              server: &mut ServerWorker,
                              tx_batch: &mut UdpSendBatch,
                              now: Instant| {
+        out_wake_pending.store(false, Ordering::Release);
+        let mut active_tok: Option<Token> = None;
+        let mut recycle_by_label: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
         while let Ok(out_batch) = out_rx.try_recv() {
             if out_batch.is_empty() {
                 continue;
             }
             let batch_label = out_batch[0].label;
             if let Some(&tok) = tok_by_label.get(&batch_label) {
-                let _ = server.send_reverse_batch_for_tok(
+                if let Some(prev_tok) = active_tok {
+                    if prev_tok != tok {
+                        let _ = server.flush_reverse_data_batch(tx_batch, prev_tok, now);
+                    }
+                }
+                let _ = server.enqueue_reverse_batch_for_tok(
                     tok,
                     out_batch.iter().map(|o| (o.label, o.pkt.as_slice())),
                     tx_batch,
                     now,
                 );
+                active_tok = Some(tok);
             }
-            if let Some(rc) = circuits.get(&batch_label) {
-                let recycled: Vec<Vec<u8>> = out_batch.into_iter().map(|o| o.pkt).collect();
+            if circuits.contains_key(&batch_label) {
+                let entry = recycle_by_label
+                    .entry(batch_label)
+                    .or_insert_with(|| Vec::with_capacity(out_batch.len()));
+                entry.extend(out_batch.into_iter().map(|o| o.pkt));
+            }
+        }
+        if let Some(tok) = active_tok {
+            let _ = server.flush_reverse_data_batch(tx_batch, tok, now);
+        }
+        for (lbl, recycled) in recycle_by_label {
+            if let Some(rc) = circuits.get(&lbl) {
                 let _ = rc.recycle_tx.send(recycled);
             }
         }
@@ -618,6 +656,7 @@ pub fn run_trunk_exit_forward(
                             cfg.server.wan_mtu,
                             out_tx.clone(),
                             Arc::clone(&waker),
+                            Arc::clone(&out_wake_pending),
                             metrics.clone(),
                         ) {
                             circuits.insert(label, rc);
@@ -647,11 +686,9 @@ pub fn run_trunk_exit_forward(
             }
         }
         if !tok_by_label.is_empty() {
-            let live_tokens: std::collections::HashSet<Token> =
-                server.active_ready_tokens().into_iter().collect();
             let mut dead_labels = Vec::new();
-            tok_by_label.retain(|&label, tok| {
-                if live_tokens.contains(tok) {
+            tok_by_label.retain(|&label, &mut tok| {
+                if server.is_token_ready(tok) {
                     true
                 } else {
                     dead_labels.push(label);
@@ -661,13 +698,14 @@ pub fn run_trunk_exit_forward(
             for label in dead_labels {
                 if let Some(rc) = circuits.get(&label) {
                     let _ = rc.tx.send(ExitCircuitInbound::ResetConnections);
-                    let _ = rc.waker.wake();
+                    rc.wake_if_needed();
                 }
             }
         }
 
         drain_out_batched(
             &out_rx,
+            &out_wake_pending,
             &circuits,
             &tok_by_label,
             &mut server,
@@ -732,14 +770,16 @@ pub fn run_trunk_exit_forward(
             }
             for (label, batch) in per_label {
                 if let Some(rc) = circuits.get(&label) {
-                    let _ = rc.tx.send(ExitCircuitInbound::PacketBatch(batch));
-                    let _ = rc.waker.wake();
+                    if rc.tx.send(ExitCircuitInbound::PacketBatch(batch)).is_ok() {
+                        rc.wake_if_needed();
+                    }
                 }
             }
         }
 
         drain_out_batched(
             &out_rx,
+            &out_wake_pending,
             &circuits,
             &tok_by_label,
             &mut server,
@@ -868,6 +908,7 @@ pub fn run_trunk_exit_reverse_rehoming(
     let first_mtu = cfg.anchors[0].client.wan_mtu;
 
     let (out_tx, out_rx) = mpsc::channel::<Vec<ExitCircuitOutbound>>();
+    let out_wake_pending = Arc::new(AtomicBool::new(false));
     let exit_handle = cfg.exit_handle.clone();
     if let Some(ref eh) = exit_handle {
         eh.attach_waker(Arc::clone(&waker));
@@ -882,6 +923,7 @@ pub fn run_trunk_exit_reverse_rehoming(
             first_mtu,
             out_tx.clone(),
             Arc::clone(&waker),
+            Arc::clone(&out_wake_pending),
             metrics.clone(),
         )?;
         circuits.insert(label, rc);
@@ -966,6 +1008,7 @@ pub fn run_trunk_exit_reverse_rehoming(
                             cur_anchor.client.wan_mtu,
                             out_tx.clone(),
                             Arc::clone(&waker),
+                            Arc::clone(&out_wake_pending),
                             metrics.clone(),
                         ) {
                             circuits.insert(label, rc);
@@ -1051,6 +1094,7 @@ pub fn run_trunk_exit_reverse_rehoming(
         // 4) 无条件排空业务电路下行回程通道并回收池化 Vec<u8> 缓冲（P0-3）：
         //    断连/重并网期间仅丢弃未就绪报文但立即归池，彻底杜绝 mpsc 无界堆积、内存暴涨、唤醒空转与恢复瞬间洪泛！
         let can_tx_downlink = outer_ready && registered;
+        out_wake_pending.store(false, Ordering::Release);
         while let Ok(out_batch) = out_rx.try_recv() {
             if out_batch.is_empty() {
                 continue;
@@ -1148,14 +1192,16 @@ pub fn run_trunk_exit_reverse_rehoming(
             }
             for (label, batch) in per_label {
                 if let Some(rc) = circuits.get(&label) {
-                    let _ = rc.tx.send(ExitCircuitInbound::PacketBatch(batch));
-                    let _ = rc.waker.wake();
+                    if rc.tx.send(ExitCircuitInbound::PacketBatch(batch)).is_ok() {
+                        rc.wake_if_needed();
+                    }
                 }
             }
         }
 
         // 7) 立刻刷出本轮回程包（未就绪时同样无条件排空并归池）
         let can_tx_now = worker.is_ready(tunnel_key) && registered;
+        out_wake_pending.store(false, Ordering::Release);
         while let Ok(out_batch) = out_rx.try_recv() {
             if out_batch.is_empty() {
                 continue;
