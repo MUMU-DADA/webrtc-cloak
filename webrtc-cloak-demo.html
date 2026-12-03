@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>WebRTC-Cloak V4.0 (v0.9.2) 协议原理、单干线编排、透传热切换与红蓝对抗交互演示</title>
+<title>WebRTC-Cloak V4.0 (v0.9.3) 协议原理、单干线编排、透传热切换与红蓝对抗交互演示</title>
 <style>
   :root {
     --bg: #070b14;
@@ -496,11 +496,11 @@
 <div class="container">
   <header>
     <div class="title-wrap">
-      <h1>WebRTC-Cloak V4.0 (v0.9.2) 协议原理、单干线编排、透传热切换与对抗交互演示</h1>
+      <h1>WebRTC-Cloak V4.0 (v0.9.3) 协议原理、单干线编排、透传热切换与对抗交互演示</h1>
       <p>纯 Rust · 零 C 依赖 · <strong>Chromium/BoringSSL 对齐 DTLS 1.3 默认锁定</strong> (<code>patches/dimpl</code>) + <strong>libwebrtc ≤1200B 双 SSRC SRTP</strong> + <strong>单跨境干线 MPLS 节点编排 (<code>node</code>/<code>ctl</code> + <code>A2-Lite</code> PFS + <code>PlainMPLS</code>)</strong> + <strong>零回环内嵌代理 (<code>proxy</code> + 高 BDP 窗口)</strong> + <strong>着色防探测透传中继 (<code>passthrough</code>)</strong></p>
     </div>
     <div class="badge-row">
-      <span class="badge green">V4.0 · v0.9.2</span>
+      <span class="badge green">V4.0 · v0.9.3</span>
       <span class="badge purple">默认 DTLS 1.3 · L=0 Ack/Alert · BoringSSL GREASE</span>
       <span class="badge">单干线 MPLS + 着色透传 + SIGHUP 热切</span>
       <span class="badge amber">全架构 SIMD · ≤1200B Video MTU</span>
@@ -791,8 +791,8 @@
   <!-- ==================== SECTION 4: EVOLUTION, BENCHMARKS & BOUNDARIES ==================== -->
   <section class="card" id="sec-bench">
     <div class="card-head">
-      <div class="card-title"><span class="dot amber"></span> 4. V3 → V4.0 (v0.9.2) 关键演进、实测指标与客观边界</div>
-      <span class="badge green">V4.0 · v0.9.2 · 98 项测试全绿 + 16 架构</span>
+      <div class="card-title"><span class="dot amber"></span> 4. V3 → V4.0 (v0.9.3) 关键演进、实测指标与客观边界</div>
+      <span class="badge green">V4.0 · v0.9.3 · 104 项测试全绿 + 16 架构</span>
     </div>
 
     <div class="evo-grid">
@@ -845,7 +845,7 @@
         </ul>
       </div>
       <div class="evo-card">
-        <div class="ec-tag">v0.9.0 ~ v0.9.2 · 单跨境干线 MPLS 编排、零分配批处理与全栈 libwebrtc 伪装硬化</div>
+        <div class="ec-tag">v0.9.0 ~ v0.9.3 · 单跨境干线 MPLS 编排、SIMD Cauchy FEC 与全栈 libwebrtc 伪装硬化</div>
         <div class="ec-title">node/ctl 0-RST 门面 + A2-Lite PFS / 零分配干线池化 + ≤1200B 红蓝硬化</div>
         <ul>
           <li><strong>统一多通道节点守护与零分配干线交换（<code>node</code> + <code>ctl</code>）</strong>：<code>LocalProxyFacade</code> 本地端口终身钉死（跨节点/协议切流 <code>0 RST</code>）；单一外层 WebRTC 干线借 <code>0xFFFB</code> MPLS 标签复用多电路，内置端到端 <strong><code>A2-Lite</code> P-256 真 PFS</strong>、VIP/DRR 注水公平调度、<code>TrunkRelay</code> 512 槽对象池零分配换标、<code>LocalExit</code> 64 槽跨批 <code>sendmmsg</code> 合并、<code>eventfd</code> 原子唤醒去重与纯海外段零拷贝 <strong><code>PlainMPLS</code></strong>。</li>
@@ -874,18 +874,18 @@
       <div class="metric-box">
         <div class="m-label">Apple Silicon (ARM64, 12C)</div>
         <div class="m-val purple">18.7 / 127.4 Gbps</div>
-        <div class="m-note">单核 18,720M / 12核 127.4G · ChaCha20 4,027M · 98 项测试全绿</div>
+        <div class="m-note">单核 18,720M / 12核 127.4G · ChaCha20 4,027M · 104 项测试全绿</div>
       </div>
     </div>
 
     <div class="boundary-note">
-      <strong>客观工程定位与适用边界（<code>v0.9.2</code>）：</strong>
-      本项目提供<strong>透明 UDP 封装（<code>client</code>/<code>server</code>/<code>relay</code>/<code>reverse</code>）</strong>、<strong>可选零回环内嵌 SOCKS5/TCP 转发代理（<code>proxy</code>）</strong>以及<strong>声明式多通道单干线节点守护进程（<code>node</code>/<code>ctl</code>）</strong>，非内核 TUN VPN；<code>v0.9.2</code> 全模式与 <code>v0.9.0</code>/<code>v0.8.0</code>/<code>v0.7.x</code> 保持 100% 线格式兼容（较 <code>v0.6.x</code> 需两端升级，DNAT 场景使用 <code>--stun-scope</code> 对齐）。<code>bypass</code> 与海外 <code>PlainMPLS</code> 严禁用于存在 DPI 的跨境链路（配置解析层已对 <code>cn</code> 区域硬拦截 <code>plain_mpls</code>）；在彻底禁止 100% UDP 出口或高强度单租户宏观 NetFlow 流量分析场景下仍存在物理与拓扑边界。
+      <strong>客观工程定位与适用边界（<code>v0.9.3</code>）：</strong>
+      本项目提供<strong>透明 UDP 封装（<code>client</code>/<code>server</code>/<code>relay</code>/<code>reverse</code>）</strong>、<strong>可选零回环内嵌 SOCKS5/TCP 转发代理（<code>proxy</code>）</strong>以及<strong>声明式多通道单干线节点守护进程（<code>node</code>/<code>ctl</code>）</strong>，非内核 TUN VPN；<code>v0.9.3</code> 全模式与 <code>v0.9.2</code>/<code>v0.9.1</code>/<code>v0.9.0</code>/<code>v0.8.0</code>/<code>v0.7.x</code> 保持 100% 线格式兼容（较 <code>v0.6.x</code> 需两端升级，DNAT 场景使用 <code>--stun-scope</code> 对齐）。<code>bypass</code> 与海外 <code>PlainMPLS</code> 严禁用于存在 DPI 的跨境链路（配置解析层已对 <code>cn</code> 区域硬拦截 <code>plain_mpls</code>）；在彻底禁止 100% UDP 出口或高强度单租户宏观 NetFlow 流量分析场景下仍存在物理与拓扑边界。
     </div>
   </section>
 
   <footer>
-    WebRTC-Cloak V4.0 / v0.9.2 (Pure Rust · patches/dimpl DTLS 1.3 · patches/quinn-proto · mio) · 单文件离线 / GitHub Pages 交互原理演示 · 仅供网络协议学习与授权实验
+    WebRTC-Cloak V4.0 / v0.9.3 (Pure Rust · patches/dimpl DTLS 1.3 · patches/quinn-proto · mio) · 单文件离线 / GitHub Pages 交互原理演示 · 仅供网络协议学习与授权实验
   </footer>
 </div>
 

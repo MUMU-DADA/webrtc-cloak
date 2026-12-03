@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Pure%20Rust%20%7C%20Zero%20C%20Deps-orange.svg)](#从源码构建与目录结构)
-[![Protocol Spec](https://img.shields.io/badge/Protocol%20Spec-V4.0%20%7C%20v0.9.2-6366f1.svg)](./SPEC.md)
+[![Protocol Spec](https://img.shields.io/badge/Protocol%20Spec-V4.0%20%7C%20v0.9.3-6366f1.svg)](./SPEC.md)
 [![Interactive Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-0ea5e9.svg)](https://mumu-dada.github.io/webrtc-cloak/)
 [![Release](https://img.shields.io/github/v/release/MUMU-DADA/webrtc-cloak?color=10b981)](https://github.com/MUMU-DADA/webrtc-cloak/releases)
 
@@ -12,11 +12,11 @@
 
 > [!TIP]
 > - **在线交互式原理演示**：👉 **[https://mumu-dada.github.io/webrtc-cloak/](https://mumu-dada.github.io/webrtc-cloak/)**（对抗与自愈推演、字节级报文解剖、双 SSRC / PPPoE MTU 1488 模拟，亦可离线打开 [`webrtc-cloak-demo.html`](./webrtc-cloak-demo.html)）
-> - **协议规范文档（线格式 / 密钥派生 / 状态机 / 全模式与 SIMD）**：👉 **[`SPEC.md`](./SPEC.md)**（`V4.0 / v0.9.2`）
+> - **协议规范文档（线格式 / 密钥派生 / 状态机 / 全模式与 SIMD）**：👉 **[`SPEC.md`](./SPEC.md)**（`V4.0 / v0.9.3`）
 > - **全平台预编译下载（16 架构）**：👉 **[GitHub Releases](https://github.com/MUMU-DADA/webrtc-cloak/releases/latest)**（Linux 11 架构静态 musl、macOS ARM64/x86_64、Windows x86_64/ARM64/i686 与 `SHA256SUMS.txt`）
 
 > [!IMPORTANT]
-> **`v0.9.2` 升级与兼容说明**：**`v0.9.2` 全模式与 `v0.9.0`、`v0.8.0`、`v0.7.x` 保持 100% 线格式兼容**（定制 `patches/quinn-proto` 在 `1024B` `Initial` 首包超时后自动回退 `1200B`，客户端 STUN `0x0101` 兼容重写前后双密钥校验），支持逐台无损滚动升级；在完整保留 `v0.9.0` 声明式多通道单干线 MPLS 节点编排（`node` + `ctl`、`A2-Lite` PFS、`PlainMPLS`、`--proxy-high-bdp`）与全栈 Chromium BoringSSL / `libwebrtc` 伪装分布（包长、双 SSRC、`VIP+DRR` 与 `1.6ms` Brutal Pacer）不变的前提下，`v0.9.2` 进一步实现 `TrunkRelay` 零分配缓冲池（`TRUNK_PKT_POOL_CAP=512`）与零 `String` 克隆换标、`LocalExit` 64 槽跨批 `sendmmsg` 合并、跨线程 `eventfd` 原子唤醒去重、`FineTimer` 零等待快路径以及真实包间静默间隔（`last_video_pkt_wall_90k`）判定。相较 `v0.6.x`，升级至 `v0.7+` 需两端同步（DNAT / 端口转发场景传入一致的 `--stun-scope <TAG>`）。
+> **`v0.9.3` 升级与兼容说明**：**`v0.9.3` 全模式与 `v0.9.2`、`v0.9.1`、`v0.9.0`、`v0.8.0`、`v0.7.x` 保持 100% 线格式兼容**（支持逐台无损滚动升级）。在完整保留 `v0.9.2` 双条带交织 Cauchy UDP FEC 与 `<= 1200B` `libwebrtc` 伪装硬上限不变的前提下，`v0.9.3` 进一步实现 4-bit Split-Nibble SIMD $GF(2^8)$（`aarch64` NEON `vqtbl1q_u8` / `x86_64` SSSE3 `_mm_shuffle_epi8`）、高速大包 `0.75ms` 尾块微聚合（交互小包 `0.0ms` 即发）与丢包自适应 `(K, M)`、全链路 `64 KiB` `BytesMut` Slab 消除入站二次拷贝、`TrunkIngressHub` 上行缓冲池与 `mio::Waker` 原子唤醒去重、`LocalProxyFacade` 零队列直写快路径，以及内置 3 节点受限性能跑分与 `100.0` 标准化对比引擎（`webrtc-cloak perf`，台账见 [`docs/perf/PERF_LOG.md`](./docs/perf/PERF_LOG.md)）。相较 `v0.6.x`，升级至 `v0.7+` 需两端同步（DNAT / 端口转发场景传入一致的 `--stun-scope <TAG>`）。
 
 ---
 
@@ -88,7 +88,7 @@ flowchart LR
 
 ### 核心工程亮点
 
-- **单跨境干线 MPLS 节点编排、零分配批处理提速与全栈 `libwebrtc` 伪装硬化（`v0.9.0`–`v0.9.2`）**：
+- **单跨境干线 MPLS 节点编排、SIMD 0-RTT Cauchy FEC、零分配批处理提速与全栈 `libwebrtc` 伪装硬化（`v0.9.0`–`v0.9.3`）**：
   - **统一声明式节点守护与单干线 MPLS 复用（`node` + `ctl`）**：通过单份 `node.conf` 统一编排 `Edge` / `Relay` 节点与多命名通道（`[channels.<id>]`），客户端 `LocalProxyFacade` 终身锚定本地端口实现 `0 RST` 秒级切流与回滚（`ctl status|switch|rollback|keygen`）；`TrunkIngressHub` 将多条独立业务电路收敛至**唯一一条外层 WebRTC 干线**，以 `0xFFFB` MPLS 标签执行 $O(1)$ 换标交换（支持 `TrunkRelay` 本机 `LocalExit`、正向 `TrunkExitForward`、反向 `TrunkExitReverse` 自动重并网），由端到端 **`A2-Lite`（P-256 ECDHE + HKDF-SHA256）** 提供越过中继的真前向安全 QUIC AEAD，并在纯海外段支持零加解密 **`PlainMPLS`**（配置解析层硬阻断任何涉及 `cn` 区域的明文干线）。
   - **全栈对标 Chromium BoringSSL / `libwebrtc` 红蓝对抗伪装硬化**：
     1. **着色 `passthrough` 零泄露与防重放放大**：传入 `--psk` 时自动启用首包 STUN 着色与 `PassthroughTxidFilter`（`8192` 槽 / `25s` TTL，跨端口重放 `+0` 出站套接字分配），并在回程实时将 `0x0101` STUN `XOR-MAPPED-ADDRESS` 重写为客户端真实外网地址（IPv4 `64B` ↔ IPv6 `76B`，彻底抹除中继隐藏内层 IP 泄露）。
@@ -483,7 +483,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 │   ├── bandwidth-overhead.svg             # 4. 带宽损耗与外层流量放大折线图
 │   └── benchmark-performance.svg          # 5. 多平台加解密算力与全隧道环回跑分图
 ├── README.md                              # 项目说明、全模式指南、SIMD 矩阵与实测对比
-├── SPEC.md                                # V4.0 / v0.9.2 线格式、密码学、单干线 MPLS、伪装硬化与状态机规范
+├── SPEC.md                                # V4.0 / v0.9.3 线格式、密码学、单干线 MPLS、伪装硬化与状态机规范
 ├── webrtc-cloak-demo.html                 # 交互式协议原理演示页（离线 / GitHub Pages）
 ├── LICENSE                                # MIT 开源许可证
 └── webrtc-cloak-rs/                       # 纯 Rust 源码工程（零 C 外部库依赖 / 零 OpenSSL）

@@ -1,8 +1,8 @@
-# WebRTC-Cloak Protocol Specification (`V4.0` / `v0.9.2`)
+# WebRTC-Cloak Protocol Specification (`V4.0` / `v0.9.3`)
 
 This document specifies the wire format, cryptographic schedule, state machine, operating topologies, embedded proxy architecture, unified multi-channel single-trunk MPLS node daemon, colored zero-decrypt passthrough & `SIGHUP` hot-switch semantics, SIMD dispatch invariants, and security boundaries of `webrtc-cloak-rs`.
 
-> **Wire Compatibility Note (`v0.9.2`)**: All transport, proxy, and trunk node modes (`client`, `server`, `relay`, `reverse`, `proxy`, `node`, `selftest`) in `v0.9.2` are **100% wire-compatible with `v0.7.0`, `v0.7.1`, `v0.8.0`, and `v0.9.0`** (vendored `quinn-proto` sends `1024B` `Initial` packets and automatically falls back to `1200B` on PTO `pto_count > 0`, while clients validate `0x0101` STUN replies against both endpoint-scoped and session-migration keys) and can be upgraded seamlessly node-by-node. Relative to `v0.6.x`, upgrades to `v0.7+` require updating both endpoints together.
+> **Wire Compatibility Note (`v0.9.3`)**: All transport, proxy, and trunk node modes (`client`, `server`, `relay`, `reverse`, `proxy`, `node`, `selftest`) in `v0.9.3` are **100% wire-compatible with `v0.7.0`, `v0.7.1`, `v0.8.0`, `v0.9.0`, `v0.9.1`, and `v0.9.2`** (vendored `quinn-proto` sends `1024B` `Initial` packets and automatically falls back to `1200B` on PTO `pto_count > 0`, while clients validate `0x0101` STUN replies against both endpoint-scoped and session-migration keys) and can be upgraded seamlessly node-by-node. Relative to `v0.6.x`, upgrades to `v0.7+` require updating both endpoints together.
 
 ---
 
@@ -198,7 +198,7 @@ iv[8..12] = ext_seq[31:0]
   - **In-Process Make-Before-Break Hot-Switch (`proxy --client --hot-config <PATH>`, `v0.8.0`)**: On `SIGHUP`, keeps local SOCKS5 and `--tcp-forward` listeners open continuously, spawns a standby `(ClientWorker, QuicTunnel)` in an isolated 1M-token slot (`CLIENT_TOK_SLOT_STRIDE`), and waits up to `--hot-switch-timeout` (default `12s`) for end-to-end outer DTLS 1.3 + inner QUIC `CtrlHello` readiness. Upon readiness, atomically promotes standby to primary for all new TCP/UDP streams while moving the previous tunnel into a draining pool (up to 60s grace) so in-flight TCP streams complete with zero drops; on timeout or invalid config, automatically aborts and rolls back with zero disruption to live traffic.
   - **High-BDP Mode (`--proxy-high-bdp`, `v0.9.0`)**: Dynamically scales inner QUIC per-stream/connection receive & send windows up to `6 / 64 / 96 MiB` with `64 KiB` user-space read-ahead framing, `180ms` post-idle Brutal startup ramp, deterministic QUIC stateless reset, and an 8-byte PN/key-generation integrity tag in No-op inner QUIC mode.
 
-### 7.5 Unified Multi-Channel Node Daemon (`node` / `ctl`) & Single-Trunk MPLS Multiplexing (`v0.9.0`–`v0.9.2`)
+### 7.5 Unified Multi-Channel Node Daemon (`node` / `ctl`) & Single-Trunk MPLS Multiplexing (`v0.9.0`–`v0.9.3`)
 - **Declarative Node Daemon & `0-RST` `LocalProxyFacade`**:
   - `webrtc-cloak node -c <NODE.CONF>` orchestrates `Edge` and `Relay` roles from a single static configuration with strict anti-SSRF endpoint validation, controlled via Unix domain socket (`webrtc-cloak ctl <keygen|status|switch|rollback>`).
   - Client channels (`[channels.<id>]`) bind permanent local mixed listeners (`LocalProxyFacade`) that never close across profile switches or rollbacks, draining existing TCP/SOCKS5 connections cleanly (`0 RST`) while routing new connections to the active generation.
