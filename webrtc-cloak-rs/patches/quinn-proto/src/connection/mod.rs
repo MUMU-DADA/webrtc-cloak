@@ -808,6 +808,7 @@ impl Connection {
                         buf,
                         &mut self.stats,
                         builder.max_size - frame::ConnectionClose::SIZE_BOUND,
+                        false,
                     );
                 }
 
@@ -3159,8 +3160,16 @@ impl Connection {
         pn: u64,
     ) -> SentFrames {
         let mut sent = SentFrames::default();
+        let is_0rtt = space_id == SpaceId::Data && self.spaces[space_id].crypto.is_none();
+        // Reserve at least half of the remaining payload budget when non-ACK frames are also
+        // queued so an expanded (>64-range) piggybacked ACK never starves STREAM / control frames
+        // or violates the non-ACK-only invariant in `poll_transmit`.
+        let has_other_frames = !self.spaces[space_id].pending.is_empty(&self.streams)
+            || (space_id == SpaceId::Data
+                && (self.path.challenge.is_some()
+                    || !self.path_responses.is_empty()
+                    || self.can_send_1rtt(max_size.saturating_sub(buf.len()))));
         let space = &mut self.spaces[space_id];
-        let is_0rtt = space_id == SpaceId::Data && space.crypto.is_none();
         space.pending_acks.maybe_ack_non_eliciting();
 
         let pre_payload_len = buf.len();
@@ -3192,6 +3201,11 @@ impl Connection {
 
         // ACK
         if space.pending_acks.can_send() {
+            let ack_max_size = if has_other_frames && buf.len() == pre_payload_len {
+                buf.len() + max_size.saturating_sub(buf.len()) / 2
+            } else {
+                max_size
+            };
             Self::try_populate_acks(
                 now,
                 self.receiving_ecn,
@@ -3199,7 +3213,8 @@ impl Connection {
                 space,
                 buf,
                 &mut self.stats,
-                max_size,
+                ack_max_size,
+                ack_max_size < max_size,
             );
         }
 
@@ -3432,6 +3447,7 @@ impl Connection {
                 buf,
                 &mut self.stats,
                 max_size,
+                true,
             );
         }
 
@@ -3445,6 +3461,7 @@ impl Connection {
     ///
     /// This method assumes ACKs are pending, and should only be called if
     /// `!PendingAcks::ranges().is_empty()` returns `true`.
+    #[allow(clippy::too_many_arguments)]
     fn try_populate_acks(
         now: Instant,
         receiving_ecn: bool,
@@ -3453,6 +3470,7 @@ impl Connection {
         buf: &mut Vec<u8>,
         stats: &mut ConnectionStats,
         max_size: usize,
+        bounded_fallback: bool,
     ) {
         debug_assert!(!space.pending_acks.ranges().is_empty());
 
@@ -3481,7 +3499,18 @@ impl Connection {
             frame::Ack::encode(delay as _, space.pending_acks.ranges(), ecn, buf);
             if buf.len() > max_size {
                 buf.truncate(no_acks_len);
-                return;
+                if !bounded_fallback
+                    || !frame::Ack::encode_bounded(
+                        delay as _,
+                        space.pending_acks.ranges(),
+                        ecn,
+                        buf,
+                        max_size.saturating_sub(no_acks_len),
+                    )
+                {
+                    buf.truncate(no_acks_len);
+                    return;
+                }
             }
         } else {
             let avail = max_size.saturating_sub(no_acks_len);
@@ -4214,6 +4243,65 @@ mod tests {
             );
             assert!(frames.next().is_none());
         }
+    }
+
+    #[cfg(feature = "rustls-ring")]
+    #[test]
+    fn large_piggybacked_ack_ranges_never_starve_other_frames() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let config = crate::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        let mut endpoint =
+            crate::Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+        let now = Instant::now();
+        let (_, mut conn) = endpoint
+            .connect(now, config, "[::1]:4433".parse().unwrap(), "localhost")
+            .unwrap();
+        let keys = conn
+            .crypto
+            .initial_keys(&conn.initial_dst_cid, Side::Server);
+        let space = &mut conn.spaces[SpaceId::Initial];
+        // Populate 600 disjoint ACK ranges, clear immediate-ACK state, then feed non-eliciting
+        // packets so `space_can_send` sees `SendableFrames { acks: false, other: true }` while
+        // `populate_packet` activates `maybe_ack_non_eliciting()`.
+        for pn in (0..1200).step_by(2) {
+            space.pending_acks.insert_one(pn, now);
+            space.dedup.insert(pn);
+        }
+        space.pending_acks.acks_sent();
+        for pn in (1200..1260).step_by(2) {
+            space.pending_acks.insert_one(pn, now);
+            space.dedup.insert(pn);
+            space
+                .pending_acks
+                .packet_received(now, pn, false, &space.dedup);
+        }
+        assert!(!space.pending_acks.can_send());
+
+        let mut buf = Vec::new();
+        assert!(conn.poll_transmit(now, 1, &mut buf).is_some());
+        assert!(buf.len() <= 1200);
+
+        let (packet, _) = PartialDecode::new(
+            buf.as_slice().into(),
+            &FixedLengthConnectionIdParser::new(0),
+            crate::DEFAULT_SUPPORTED_VERSIONS,
+            false,
+        )
+        .unwrap();
+        let mut packet = packet.finish(Some(&*keys.header.remote)).unwrap();
+        keys.packet
+            .remote
+            .decrypt(0, &packet.header_data, &mut packet.payload)
+            .unwrap();
+        let frames: Vec<_> = frame::Iter::new(packet.payload.freeze())
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|f| !matches!(f, Frame::Padding))
+            .collect();
+        assert!(frames.iter().any(|f| matches!(f, Frame::Ack(_))));
+        assert!(frames.iter().any(|f| matches!(f, Frame::Crypto(_))));
     }
 
     #[test]
