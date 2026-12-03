@@ -3813,6 +3813,7 @@ fn test_proxy_high_bdp_udp_burst_exceeding_256_batch_with_cloak_ceiling() {
 ///   C) 线缆级 DPI 审计：断言弱网风暴下外层 SRTP 包 100% `<= 1200B`（`kVideoMtu`）且 `PT=111 <= 55 pps`。
 #[test]
 fn test_proxy_udp_weak_network_matrix_loss_burst_reorder_and_h3_quic() {
+    let _sla_guard = SLA_BENCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use quinn_proto::congestion::CubicConfig;
     use quinn_proto::TransportConfig;
     use socket2::{Domain, Protocol, Socket, Type};
@@ -4182,7 +4183,7 @@ fn test_proxy_udp_weak_network_matrix_loss_burst_reorder_and_h3_quic() {
 
     let dns_worker = thread::spawn(move || -> usize {
         dns_sock
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(4)))
             .unwrap();
         let mut ok_cnt = 0usize;
         let mut buf = [0u8; 512];

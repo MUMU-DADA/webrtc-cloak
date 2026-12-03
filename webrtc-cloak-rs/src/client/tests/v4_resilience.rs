@@ -447,12 +447,11 @@ fn v41_outer_health_telemetry_file_and_http_live_migration() {
     let relay_port = reserve_free_port();
     let client_port = reserve_free_port();
 
-    let reserve_tcp = || {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
+    let (cli_http_addr, srv_http_addr) = {
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        (l1.local_addr().unwrap(), l2.local_addr().unwrap())
     };
-    let cli_http_addr = reserve_tcp();
-    let srv_http_addr = reserve_tcp();
     let cli_status_file = std::env::temp_dir()
         .join(format!("wc_e2e_cli_status_{}.json", std::process::id()))
         .to_string_lossy()
