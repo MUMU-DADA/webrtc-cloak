@@ -1,0 +1,135 @@
+{
+  "version": "0.9.2",
+  "arch": "aarch64",
+  "recommended_cipher": "aes-128-gcm",
+  "alloc_tracked": true,
+  "scale": 1.00,
+  "all_passed": true,
+  "scenarios": [
+    {
+      "id": "B1_clean_tcp",
+      "condition": "0ms/0%loss | TCP main=32MiB+edge=8MiB",
+      "passed": true,
+      "wall_secs": 0.3615,
+      "tcp_main_mbps": 744.69,
+      "tcp_edge_mbps": 391.98,
+      "h3_udp_mbps": 0.00,
+      "probes_ok": 0,
+      "probes_total": 0,
+      "probe_p50_ms": 0.00,
+      "probe_p95_ms": 0.00,
+      "max_wire_udp": 0,
+      "bridge_dropped": 0,
+      "cfs_stalls": 0,
+      "note": "direct loopback saturation (no impairment bridge)",
+      "score": {"tput": 104.06, "cpu": 105.58, "csw": 101.28, "mem": 180.82, "alloc_rate": 316.41, "peak_heap": 78.11, "lat": null, "scenario_score": 116.25},
+      "nodes": [
+        {"node": "client-ingress", "payload_mib": 40.00, "user_ms": 73.092, "sys_ms": 220.644, "total_cpu_ms": 293.736, "cpu_ms_per_mib": 7.343, "equiv_1core_mbps": 1142.3, "csw_delta": 43689, "csw_per_mib": 1092.2, "max_rss_kib": 6816, "alloc_calls_delta": 48225, "allocs_per_mib": 1205.6, "alloc_kib_per_mib": 1386.5, "live_heap_kib": 1455.6, "peak_live_heap_kib": 1519.4},
+        {"node": "relay-edge", "payload_mib": 40.00, "user_ms": 33.430, "sys_ms": 220.837, "total_cpu_ms": 254.267, "cpu_ms_per_mib": 6.357, "equiv_1core_mbps": 1319.7, "csw_delta": 15120, "csw_per_mib": 378.0, "max_rss_kib": 6368, "alloc_calls_delta": 4630, "allocs_per_mib": 115.8, "alloc_kib_per_mib": 270.5, "live_heap_kib": 1214.0, "peak_live_heap_kib": 1358.5},
+        {"node": "relay-hub", "payload_mib": 32.00, "user_ms": 31.881, "sys_ms": 145.922, "total_cpu_ms": 177.803, "cpu_ms_per_mib": 5.556, "equiv_1core_mbps": 1509.7, "csw_delta": 9914, "csw_per_mib": 309.8, "max_rss_kib": 6384, "alloc_calls_delta": 17797, "allocs_per_mib": 556.2, "alloc_kib_per_mib": 1340.4, "live_heap_kib": 1036.0, "peak_live_heap_kib": 1209.2}
+      ]
+    },
+    {
+      "id": "B2_clean_h3_udp",
+      "condition": "0ms/0%loss | H3-BBR=16MiB+40udp",
+      "passed": true,
+      "wall_secs": 1.2742,
+      "tcp_main_mbps": 0.00,
+      "tcp_edge_mbps": 0.00,
+      "h3_udp_mbps": 411.57,
+      "probes_ok": 40,
+      "probes_total": 40,
+      "probe_p50_ms": 0.47,
+      "probe_p95_ms": 0.99,
+      "max_wire_udp": 0,
+      "bridge_dropped": 0,
+      "cfs_stalls": 0,
+      "note": "1350B BBR QUIC-over-SOCKS5-UDP + 0-RTT Cauchy FEC",
+      "score": {"tput": 307.56, "cpu": 324.95, "csw": 285.88, "mem": 350.40, "alloc_rate": 978.43, "peak_heap": 75.10, "lat": 106.65, "scenario_score": 283.68},
+      "nodes": [
+        {"node": "client-ingress", "payload_mib": 16.00, "user_ms": 63.614, "sys_ms": 152.116, "total_cpu_ms": 215.730, "cpu_ms_per_mib": 13.483, "equiv_1core_mbps": 622.2, "csw_delta": 32505, "csw_per_mib": 2031.6, "max_rss_kib": 8736, "alloc_calls_delta": 94455, "allocs_per_mib": 5903.4, "alloc_kib_per_mib": 2738.2, "live_heap_kib": 2838.2, "peak_live_heap_kib": 2903.8},
+        {"node": "relay-edge", "payload_mib": 16.00, "user_ms": 24.837, "sys_ms": 205.265, "total_cpu_ms": 230.102, "cpu_ms_per_mib": 14.381, "equiv_1core_mbps": 583.3, "csw_delta": 9982, "csw_per_mib": 623.9, "max_rss_kib": 6432, "alloc_calls_delta": 39, "allocs_per_mib": 2.4, "alloc_kib_per_mib": 2.2, "live_heap_kib": 1238.0, "peak_live_heap_kib": 1238.0},
+        {"node": "relay-hub", "payload_mib": 16.00, "user_ms": 40.901, "sys_ms": 201.963, "total_cpu_ms": 242.864, "cpu_ms_per_mib": 15.179, "equiv_1core_mbps": 552.6, "csw_delta": 16942, "csw_per_mib": 1058.9, "max_rss_kib": 7408, "alloc_calls_delta": 18300, "allocs_per_mib": 1143.8, "alloc_kib_per_mib": 2039.2, "live_heap_kib": 1191.8, "peak_live_heap_kib": 1398.8}
+      ]
+    },
+    {
+      "id": "B3_wan_loss_fec",
+      "condition": "120ms RTT | ~15% loss+4burst | 8% reorder",
+      "passed": true,
+      "wall_secs": 5.1866,
+      "tcp_main_mbps": 62.48,
+      "tcp_edge_mbps": 40.59,
+      "h3_udp_mbps": 83.80,
+      "probes_ok": 30,
+      "probes_total": 30,
+      "probe_p50_ms": 121.82,
+      "probe_p95_ms": 124.84,
+      "max_wire_udp": 1200,
+      "bridge_dropped": 12964,
+      "cfs_stalls": 0,
+      "note": "cross-border SRTP loss + Cauchy FEC + A2-Lite + VIP/DRR",
+      "score": {"tput": 124.19, "cpu": 114.06, "csw": 106.51, "mem": 152.87, "alloc_rate": 216.79, "peak_heap": 90.52, "lat": 106.27, "scenario_score": 121.92},
+      "nodes": [
+        {"node": "client-ingress", "payload_mib": 24.00, "user_ms": 274.001, "sys_ms": 374.907, "total_cpu_ms": 648.908, "cpu_ms_per_mib": 27.038, "equiv_1core_mbps": 310.3, "csw_delta": 107233, "csw_per_mib": 4468.0, "max_rss_kib": 62688, "alloc_calls_delta": 363682, "allocs_per_mib": 15153.4, "alloc_kib_per_mib": 8005.8, "live_heap_kib": 8748.7, "peak_live_heap_kib": 44932.6},
+        {"node": "relay-edge", "payload_mib": 24.00, "user_ms": 107.485, "sys_ms": 591.280, "total_cpu_ms": 698.765, "cpu_ms_per_mib": 29.115, "equiv_1core_mbps": 288.1, "csw_delta": 34273, "csw_per_mib": 1428.0, "max_rss_kib": 13024, "alloc_calls_delta": 17590, "allocs_per_mib": 732.9, "alloc_kib_per_mib": 500.2, "live_heap_kib": 1727.4, "peak_live_heap_kib": 6617.0},
+        {"node": "relay-hub", "payload_mib": 20.00, "user_ms": 204.480, "sys_ms": 408.705, "total_cpu_ms": 613.185, "cpu_ms_per_mib": 30.659, "equiv_1core_mbps": 273.6, "csw_delta": 33008, "csw_per_mib": 1650.4, "max_rss_kib": 31232, "alloc_calls_delta": 100489, "allocs_per_mib": 5024.4, "alloc_kib_per_mib": 3707.3, "live_heap_kib": 2095.2, "peak_live_heap_kib": 15961.7}
+      ]
+    },
+    {
+      "id": "B4_cfs_half_core",
+      "condition": "20ms RTT | CFS 20ms/40ms stall on relays",
+      "passed": true,
+      "wall_secs": 2.4307,
+      "tcp_main_mbps": 77.87,
+      "tcp_edge_mbps": 63.26,
+      "h3_udp_mbps": 91.71,
+      "probes_ok": 30,
+      "probes_total": 30,
+      "probe_p50_ms": 28.21,
+      "probe_p95_ms": 36.21,
+      "max_wire_udp": 1200,
+      "bridge_dropped": 0,
+      "cfs_stalls": 60,
+      "note": "periodic SIGSTOP/SIGCONT KVM vCPU preemption",
+      "score": {"tput": 142.85, "cpu": 163.32, "csw": 162.64, "mem": 235.63, "alloc_rate": 440.87, "peak_heap": 92.07, "lat": 113.72, "scenario_score": 159.84},
+      "nodes": [
+        {"node": "client-ingress", "payload_mib": 24.00, "user_ms": 122.309, "sys_ms": 251.055, "total_cpu_ms": 373.364, "cpu_ms_per_mib": 15.557, "equiv_1core_mbps": 539.2, "csw_delta": 51710, "csw_per_mib": 2154.6, "max_rss_kib": 15296, "alloc_calls_delta": 136068, "allocs_per_mib": 5669.5, "alloc_kib_per_mib": 3930.8, "live_heap_kib": 6329.4, "peak_live_heap_kib": 6652.7},
+        {"node": "relay-edge", "payload_mib": 24.00, "user_ms": 46.459, "sys_ms": 330.614, "total_cpu_ms": 377.073, "cpu_ms_per_mib": 15.711, "equiv_1core_mbps": 533.9, "csw_delta": 10671, "csw_per_mib": 444.6, "max_rss_kib": 13168, "alloc_calls_delta": 9821, "allocs_per_mib": 409.2, "alloc_kib_per_mib": 353.6, "live_heap_kib": 2201.7, "peak_live_heap_kib": 6399.9},
+        {"node": "relay-hub", "payload_mib": 20.00, "user_ms": 75.948, "sys_ms": 248.184, "total_cpu_ms": 324.132, "cpu_ms_per_mib": 16.207, "equiv_1core_mbps": 517.6, "csw_delta": 10370, "csw_per_mib": 518.5, "max_rss_kib": 23504, "alloc_calls_delta": 52150, "allocs_per_mib": 2607.5, "alloc_kib_per_mib": 2882.0, "live_heap_kib": 2587.2, "peak_live_heap_kib": 10853.9}
+      ]
+    },
+    {
+      "id": "B5_tight_sockbuf_256k",
+      "condition": "40ms RTT | sockbuf cap=256 KiB",
+      "passed": true,
+      "wall_secs": 2.6053,
+      "tcp_main_mbps": 64.94,
+      "tcp_edge_mbps": 81.05,
+      "h3_udp_mbps": 44.93,
+      "probes_ok": 30,
+      "probes_total": 30,
+      "probe_p50_ms": 41.26,
+      "probe_p95_ms": 43.94,
+      "max_wire_udp": 1200,
+      "bridge_dropped": 0,
+      "cfs_stalls": 0,
+      "note": "un-tuned kernel socket buffer ceiling on all 3 nodes",
+      "score": {"tput": 113.25, "cpu": 139.95, "csw": 124.78, "mem": 201.62, "alloc_rate": 316.25, "peak_heap": 102.63, "lat": 117.08, "scenario_score": 135.99},
+      "nodes": [
+        {"node": "client-ingress", "payload_mib": 24.00, "user_ms": 232.915, "sys_ms": 452.885, "total_cpu_ms": 685.800, "cpu_ms_per_mib": 28.575, "equiv_1core_mbps": 293.6, "csw_delta": 117902, "csw_per_mib": 4912.6, "max_rss_kib": 20432, "alloc_calls_delta": 368557, "allocs_per_mib": 15356.5, "alloc_kib_per_mib": 8433.7, "live_heap_kib": 9209.2, "peak_live_heap_kib": 9911.9},
+        {"node": "relay-edge", "payload_mib": 24.00, "user_ms": 86.976, "sys_ms": 602.904, "total_cpu_ms": 689.880, "cpu_ms_per_mib": 28.745, "equiv_1core_mbps": 291.8, "csw_delta": 34875, "csw_per_mib": 1453.1, "max_rss_kib": 12368, "alloc_calls_delta": 12925, "allocs_per_mib": 538.5, "alloc_kib_per_mib": 394.5, "live_heap_kib": 1759.7, "peak_live_heap_kib": 6174.7},
+        {"node": "relay-hub", "payload_mib": 20.00, "user_ms": 170.057, "sys_ms": 447.048, "total_cpu_ms": 617.105, "cpu_ms_per_mib": 30.855, "equiv_1core_mbps": 271.9, "csw_delta": 42146, "csw_per_mib": 2107.3, "max_rss_kib": 34000, "alloc_calls_delta": 117412, "allocs_per_mib": 5870.6, "alloc_kib_per_mib": 5080.4, "live_heap_kib": 2178.7, "peak_live_heap_kib": 20803.1}
+      ]
+    }
+  ],
+  "scorecard": {
+    "baseline_source": "docs/perf/v0.9.2-r0-baseline.json",
+    "alloc_scored": true,
+    "throughput_score": 145.09,
+    "cpu_efficiency_score": 154.99,
+    "csw_efficiency_score": 144.31,
+    "memory_alloc_score": 215.07,
+    "tail_latency_score": 110.83,
+    "overall_score": 154.27
+  }
+}

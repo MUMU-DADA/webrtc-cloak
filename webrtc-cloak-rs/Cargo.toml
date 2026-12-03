@@ -8,6 +8,7 @@ description = "Pure-Rust RFC 7983 WebRTC (ICE STUN + DTLS 1.3/1.2 + Dual-SSRC SR
 [features]
 default = ["embedded-proxy"]
 embedded-proxy = ["dep:quinn-proto", "dep:bytes"]
+perf-alloc = []
 
 [dependencies]
 aes = "0.9"

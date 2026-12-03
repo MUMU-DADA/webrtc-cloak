@@ -10,7 +10,8 @@
 //! - **微秒级非阻塞零拷贝开销**：单线程 `mio::Poll` 驱动 + `TCP_NODELAY`，本地回环附加延迟 `<20μs`。
 
 use crate::constants::{
-    enable_tcp_keepalive, is_transient_socket_err, PortableAtomicU64 as AtomicU64,
+    enable_tcp_keepalive, is_transient_socket_err, set_sock_buffers_clamped,
+    PortableAtomicU64 as AtomicU64, SOCK_BUF_4MIB,
 };
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
@@ -26,7 +27,7 @@ use std::time::{Duration, Instant};
 const ACCEPT_TOK: Token = Token(0);
 const WAKE_TOK: Token = Token(1);
 const CONN_TOK_BASE: usize = 16;
-const IO_BUF_CAP: usize = 32 * 1024;
+const IO_BUF_CAP: usize = 64 * 1024;
 const MAX_PENDING_BUF: usize = 256 * 1024;
 const MAX_FACADE_PAIRS: usize = 4096;
 const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -222,7 +223,8 @@ fn run_facade_loop(
     let mut next_pair_id: u64 = 1;
     let mut next_tok: usize = CONN_TOK_BASE;
     let mut events = Events::with_capacity(256);
-    let mut scratch = [0u8; IO_BUF_CAP];
+    let mut scratch = vec![0u8; IO_BUF_CAP];
+    let mut dirty_pairs: Vec<u64> = Vec::with_capacity(64);
     let mut last_sweep = Instant::now();
 
     let sync_counts = |pairs: &HashMap<u64, BridgePair>,
@@ -248,7 +250,7 @@ fn run_facade_loop(
 
         let mut need_cmd_drain = false;
         let mut need_accept = false;
-        let mut dirty_pairs: Vec<u64> = Vec::new();
+        dirty_pairs.clear();
 
         for ev in events.iter() {
             match ev.token() {
@@ -321,12 +323,20 @@ fn run_facade_loop(
                         }
                         let _ = client_stream.set_nodelay(true);
                         enable_tcp_keepalive(&client_stream);
+                        set_sock_buffers_clamped(
+                            &socket2::SockRef::from(&client_stream),
+                            SOCK_BUF_4MIB,
+                        );
                         let Ok(mut backend_stream) = TcpStream::connect(backend_addr) else {
                             drop(client_stream);
                             continue;
                         };
                         let _ = backend_stream.set_nodelay(true);
                         enable_tcp_keepalive(&backend_stream);
+                        set_sock_buffers_clamped(
+                            &socket2::SockRef::from(&backend_stream),
+                            SOCK_BUF_4MIB,
+                        );
 
                         let c_tok = alloc_tok(&mut next_tok, &tok_to_pair);
                         let b_tok = alloc_tok(&mut next_tok, &tok_to_pair);
@@ -395,7 +405,7 @@ fn run_facade_loop(
             dirty_pairs.sort_unstable();
             dirty_pairs.dedup();
             let mut removed_any = false;
-            for pid in dirty_pairs {
+            for pid in dirty_pairs.drain(..) {
                 let should_drop = if let Some(pair) = pairs.get_mut(&pid) {
                     refresh_pair_interests(&poll, pair)
                 } else {
@@ -467,6 +477,37 @@ fn remove_pair(
     }
 }
 
+fn flush_pending_queue(
+    src_q: &mut VecDeque<u8>,
+    dst: &mut TcpStream,
+    dst_eof: &mut bool,
+    fatal: &mut bool,
+) {
+    while !src_q.is_empty() {
+        let (s1, _) = src_q.as_slices();
+        if s1.is_empty() {
+            src_q.make_contiguous();
+            continue;
+        }
+        match dst.write(s1) {
+            Ok(0) => {
+                *dst_eof = true;
+                src_q.clear();
+                break;
+            }
+            Ok(n) => {
+                src_q.drain(..n);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(_) => {
+                *fatal = true;
+                break;
+            }
+        }
+    }
+}
+
 fn handle_pair_event(
     pair: &mut BridgePair,
     side: Side,
@@ -487,7 +528,40 @@ fn handle_pair_event(
         }
     }
 
-    // 1) Read from client -> c2b
+    // 0) 优先排空既有积压队列，使直通快路径在队列腾空后立即零拷贝生效
+    let mut fatal = false;
+    if pair.backend_connected && !pair.c2b.is_empty() {
+        flush_pending_queue(
+            &mut pair.c2b,
+            &mut pair.backend,
+            &mut pair.backend_eof,
+            &mut fatal,
+        );
+        if fatal {
+            pair.client_eof = true;
+            pair.backend_eof = true;
+            pair.c2b.clear();
+            pair.b2c.clear();
+            return;
+        }
+    }
+    if !pair.b2c.is_empty() {
+        flush_pending_queue(
+            &mut pair.b2c,
+            &mut pair.client,
+            &mut pair.client_eof,
+            &mut fatal,
+        );
+        if fatal {
+            pair.client_eof = true;
+            pair.backend_eof = true;
+            pair.c2b.clear();
+            pair.b2c.clear();
+            return;
+        }
+    }
+
+    // 1) Read from client -> 优先零队列直写 backend（未写完再落盘 c2b；严格读尽直至 WouldBlock 或上限以保 EPOLLET）
     if side == Side::Client && readable && !pair.client_eof {
         if pair.c2b.len() >= MAX_PENDING_BUF {
             pair.client_read_paused = true;
@@ -505,7 +579,35 @@ fn handle_pair_event(
                         pair.client_read_paused = false;
                         break;
                     }
-                    Ok(n) => pair.c2b.extend(&scratch[..n]),
+                    Ok(n) => {
+                        if pair.backend_connected && pair.c2b.is_empty() && !pair.backend_eof {
+                            let mut written = 0usize;
+                            while written < n {
+                                match pair.backend.write(&scratch[written..n]) {
+                                    Ok(0) => {
+                                        pair.backend_eof = true;
+                                        written = n;
+                                        break;
+                                    }
+                                    Ok(w) => written += w,
+                                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                                    Err(_) => {
+                                        pair.client_eof = true;
+                                        pair.backend_eof = true;
+                                        pair.c2b.clear();
+                                        pair.b2c.clear();
+                                        return;
+                                    }
+                                }
+                            }
+                            if written < n {
+                                pair.c2b.extend(&scratch[written..n]);
+                            }
+                        } else {
+                            pair.c2b.extend(&scratch[..n]);
+                        }
+                    }
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         pair.client_read_paused = false;
@@ -523,7 +625,7 @@ fn handle_pair_event(
         }
     }
 
-    // 2) Read from backend -> b2c
+    // 2) Read from backend -> 优先零队列直写 client（未写完再落盘 b2c；严格保 EPOLLET）
     if side == Side::Backend && readable && pair.backend_connected && !pair.backend_eof {
         if pair.b2c.len() >= MAX_PENDING_BUF {
             pair.backend_read_paused = true;
@@ -541,7 +643,35 @@ fn handle_pair_event(
                         pair.backend_read_paused = false;
                         break;
                     }
-                    Ok(n) => pair.b2c.extend(&scratch[..n]),
+                    Ok(n) => {
+                        if pair.b2c.is_empty() && !pair.client_eof {
+                            let mut written = 0usize;
+                            while written < n {
+                                match pair.client.write(&scratch[written..n]) {
+                                    Ok(0) => {
+                                        pair.client_eof = true;
+                                        written = n;
+                                        break;
+                                    }
+                                    Ok(w) => written += w,
+                                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                                    Err(_) => {
+                                        pair.client_eof = true;
+                                        pair.backend_eof = true;
+                                        pair.c2b.clear();
+                                        pair.b2c.clear();
+                                        return;
+                                    }
+                                }
+                            }
+                            if written < n {
+                                pair.b2c.extend(&scratch[written..n]);
+                            }
+                        } else {
+                            pair.b2c.extend(&scratch[..n]);
+                        }
+                    }
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         pair.backend_read_paused = false;
@@ -559,67 +689,7 @@ fn handle_pair_event(
         }
     }
 
-    // 3) Flush c2b -> backend
-    if pair.backend_connected && !pair.c2b.is_empty() {
-        while !pair.c2b.is_empty() {
-            let (s1, _) = pair.c2b.as_slices();
-            if s1.is_empty() {
-                pair.c2b.make_contiguous();
-                continue;
-            }
-            match pair.backend.write(s1) {
-                Ok(0) => {
-                    pair.backend_eof = true;
-                    pair.c2b.clear();
-                    break;
-                }
-                Ok(n) => {
-                    pair.c2b.drain(..n);
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    pair.client_eof = true;
-                    pair.backend_eof = true;
-                    pair.c2b.clear();
-                    pair.b2c.clear();
-                    return;
-                }
-            }
-        }
-    }
-
-    // 4) Flush b2c -> client
-    if !pair.b2c.is_empty() {
-        while !pair.b2c.is_empty() {
-            let (s1, _) = pair.b2c.as_slices();
-            if s1.is_empty() {
-                pair.b2c.make_contiguous();
-                continue;
-            }
-            match pair.client.write(s1) {
-                Ok(0) => {
-                    pair.client_eof = true;
-                    pair.b2c.clear();
-                    break;
-                }
-                Ok(n) => {
-                    pair.b2c.drain(..n);
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    pair.client_eof = true;
-                    pair.backend_eof = true;
-                    pair.c2b.clear();
-                    pair.b2c.clear();
-                    return;
-                }
-            }
-        }
-    }
-
-    // 5) Propagate clean half-closes once buffers drain
+    // 3) Propagate clean half-closes once buffers drain
     if pair.client_eof && pair.c2b.is_empty() && !pair.backend_write_shut && pair.backend_connected
     {
         let _ = pair.backend.shutdown(Shutdown::Write);

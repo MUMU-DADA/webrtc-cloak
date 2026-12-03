@@ -156,6 +156,10 @@ fn handle_local_ctl_client(stream: &mut UnixStream, daemon: &mut NodeDaemon) {
                 st.facade_active_conns,
             )
         }
+        ["RUSAGE"] => crate::alloc_prof::process_rusage_snapshot(false).encode_kv_line(),
+        ["RUSAGE", "RESET_PEAK"] => {
+            crate::alloc_prof::process_rusage_snapshot(true).encode_kv_line()
+        }
         ["SWITCH", spec] => match daemon
             .prepare_profile(spec, None)
             .and_then(|_| daemon.commit_staged())

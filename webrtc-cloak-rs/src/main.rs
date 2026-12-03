@@ -1,5 +1,6 @@
 //! CLI 参数解析与子命令分发入口。
 
+mod alloc_prof;
 mod bench_tools;
 mod bypass;
 mod client;
@@ -7,9 +8,15 @@ mod constants;
 mod control;
 mod hot_reload;
 mod node;
+#[cfg(feature = "embedded-proxy")]
+mod perf;
 mod protocol;
 #[cfg(feature = "embedded-proxy")]
 mod proxy;
+
+#[cfg(all(feature = "perf-alloc", target_has_atomic = "64"))]
+#[global_allocator]
+static GLOBAL_ALLOC: crate::alloc_prof::TrackingAllocator = crate::alloc_prof::TrackingAllocator;
 mod relay;
 mod reverse;
 mod selftest;
@@ -198,6 +205,7 @@ fn usage() -> ! {
          webrtc-cloak node -c <NODE.CONF> [--ctl-sock <UNIX_SOCK>]\n  \
          webrtc-cloak ctl <keygen|status|switch|rollback> [OPTIONS]\n  \
          webrtc-cloak bench [count] [payload_bytes] [all|aes-gcm|chacha20|blake2b]\n  \
+         webrtc-cloak perf [--scenario all|clean|b1|b2|b3|b4|b5|wan|cfs|sockbuf] [--quick | --scale <FACTOR>] [--cfs-period-ms 40] [--cfs-quota-ms 20] [--sockbuf-kib 256] [--baseline-json <PATH>] [--save-json <PATH>] [--compare <CANDIDATE.json>] [--json]\n  \
          webrtc-cloak selftest --server-host <IP|HOST> [--server-port 19643] (--psk <KEY> | --psk-file <PATH> | env WEBRTC_CLOAK_PSK) [--stun-scope <TAG>] [--cipher auto|aes-gcm|chacha20|blake2b] [--dtls-min-version 1.3|1.2|auto] [--mtu 1488] [--count 20] [--no-probe] [--no-color] [--json]\n  \
          webrtc-cloak selftest [--local] [--cipher auto|aes-gcm|chacha20|blake2b] [--dtls-min-version 1.3|1.2|auto] [--mtu 1488] [--no-color] [--json]"
     );
@@ -1384,6 +1392,57 @@ fn run() -> Result<(), pico_args::Error> {
                 eprintln!("ctl error: {}", e);
                 process::exit(1);
             }
+        }
+        #[cfg(feature = "embedded-proxy")]
+        "perf" => {
+            let mut opts = crate::perf::PerfOptions::default();
+            if let Some(sc) = args.opt_value_from_str::<_, String>("--scenario")? {
+                opts.scenario = crate::perf::PerfScenarioFilter::parse(&sc).unwrap_or_else(|e| {
+                    eprintln!("{}", e);
+                    process::exit(2);
+                });
+            }
+            if args.contains("--quick") {
+                opts.scale = 0.25;
+            }
+            if let Some(s) = args.opt_value_from_str::<_, f64>("--scale")? {
+                opts.scale = s;
+            }
+            if let Some(p) = args.opt_value_from_str::<_, u64>("--cfs-period-ms")? {
+                opts.cfs_period_ms = p;
+            }
+            if let Some(q) = args.opt_value_from_str::<_, u64>("--cfs-quota-ms")? {
+                opts.cfs_quota_ms = q;
+            }
+            if let Some(k) = args.opt_value_from_str::<_, usize>("--sockbuf-kib")? {
+                opts.sockbuf_kib = k;
+            }
+            if let Some(path) = args.opt_value_from_str::<_, String>("--baseline-json")? {
+                opts.baseline_json = Some(path);
+            }
+            if let Some(path) = args.opt_value_from_str::<_, String>("--save-json")? {
+                opts.save_json = Some(path);
+            }
+            if let Some(path) = args.opt_value_from_str::<_, String>("--compare")? {
+                opts.compare_json = Some(path);
+            }
+            if args.contains("--json") {
+                opts.json = true;
+            }
+            check_no_extra(args);
+            match crate::perf::run_perf_suite(opts) {
+                Ok(true) => {}
+                Ok(false) => process::exit(1),
+                Err(e) => {
+                    eprintln!("perf error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        #[cfg(not(feature = "embedded-proxy"))]
+        "perf" => {
+            eprintln!("This binary was built without the 'embedded-proxy' feature.");
+            process::exit(2);
         }
         _ => usage(),
     }

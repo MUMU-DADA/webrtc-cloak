@@ -5,14 +5,17 @@
 //! 端到端拥塞控制协议（如 HTTP/3 QUIC `BBR` / `Cubic` 1350B UDP 443）与低延迟小包 UDP 设计：
 //! - **外层伪装零弱化**：所有数据分片与冗余校验分片均严格切分封装在 `max_dgram`（默认 `<= 1058B`）之内，
 //!   叠加内层 QUIC 与外层 SRTP 后 100% 严守 Chromium `libwebrtc` `kVideoMtu = 1200B` 硬上限；
-//! - **0-RTT 纠删恢复**：2 路交织 `(K=6, M=6)` 系统型 Cauchy 矩阵可瞬时无感吸收单波多达 **12 个连续外层丢包**，
-//!   将 18% 物理丢包率在单程内压缩至 `< 0.1%`，且每次事件循环读尽套接字（`WouldBlock`）时立即以自适应冗余刷出尾块，
-//!   确保单包 DNS / 游戏小包 **0.0ms 发送驻留延迟**；
-//! - **18ms 轻量保序滑窗 + 4096 包去重位图**：消除外层网络微乱序与双条带恢复时差引发的端到端 `Cubic`/`BBR`
-//!   `kPacketThreshold = 3` 假性丢包降窗，并与低速/握手期 `STREAM_CMD_UDP` 可靠流备份共享 `pkt_seq` 去重空间，
-//!   兼顾 100+ Mbps 高吞吐与 800ms 全断流黑洞 100% 存活。
+//! - **0-RTT 纠删恢复 + 丢包自适应 `(K, M)`**：冷启动与高丢包（`>=3.5%`）自动满档 `(K=5, M=8)` 双条带交织，
+//!   单波瞬时无感吸收多达 **16 个连续外层丢包**；低损链路稳态自动降档至 `(K=8, M=1)`（仅 12.5% 冗余），
+//!   交互式小包 `0.0ms` 立即刷出、高速流式大包采用 `0.75ms` 微聚合防止 `k=1` 过早封口导致 6x 校验放大；
+//! - **4-bit Split-Nibble SIMD $GF(2^8)$ + 零分配 Slab/环形池复用**：`aarch64` NEON (`vqtbl1q_u8`) 与
+//!   `x86_64` SSSE3 (`_mm_shuffle_epi8`) 每指令并行计算 16 字节，发送端 `64 KiB` `BytesMut` Slab 与接收端
+//!   128 槽位图复池将稳态堆分配压至接近 0；
+//! - **22ms 轻量保序滑窗 + 4096 包去重位图**：消除外层网络微乱序与双条带恢复时差引发的端到端 `Cubic`/`BBR`
+//!   `kPacketThreshold = 3` 假性丢包降窗，并与低速/握手期 `STREAM_CMD_UDP` 可靠流备份共享 `pkt_seq` 去重空间。
 
 use super::proto::TargetAddr;
+use bytes::{Bytes, BytesMut};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -40,19 +43,29 @@ const PARITY_VLEN_HDR: usize = 2;
 const MAX_K: usize = 8;
 const MAX_M: usize = 8;
 
-/// 满块参数：2 条带 × `(K=6, M=6)`，真交织编织后单波可瞬时吸收 **12 个连续外层丢包**！
+/// 高丢包/冷启动默认满块参数：2 条带 × `(K=5, M=8)`，双条带编织单波可瞬时吸收多达 16 个连续丢包。
 const FULL_BLOCK_K: usize = 5;
 const FULL_BLOCK_M: usize = 8;
 const STRIPE_COUNT: usize = 2;
 
+/// 高速流式大包（`> 160 pps`）尾块微聚合窗口（`0.75ms`）：数据分片仍 0ms 直发，仅避免 `k=1` 过早封口发 10 个校验包。
+const BULK_TAIL_HOLD: Duration = Duration::from_micros(750);
+
+/// 发送端 `BytesMut` Slab 分块大小（每次分配 64 KiB，摊薄 55+ 个数据报至 1 次分配）。
+const FEC_TX_SLAB_BYTES: usize = 64 * 1024;
+
 /// 接收端 FEC 块环形缓冲槽位数（每连接固定 128 槽，O(1) 定位、零动态淘汰扫描）。
 const RX_BLOCK_RING_SIZE: usize = 128;
+
+/// 接收端分片/载荷复池上限。
+const MAX_RX_BUF_POOL: usize = 256;
+const MAX_POOLED_BUF_CAP: usize = 2048;
 
 /// 单包多分片重组缓存上限与超时。
 const MAX_PKT_FRAG_ENTRIES: usize = 4096;
 const PKT_FRAG_TTL: Duration = Duration::from_millis(600);
 
-/// 接收端每会话微乱序保序等待上限（18ms：吸收 10ms 外层乱序 + 双条带尾分片到达时差，且绝不拖慢交互式尾延迟）。
+/// 接收端每会话微乱序保序等待上限（22ms：吸收外层乱序 + 双条带尾分片到达时差，且绝不拖慢交互式尾延迟）。
 pub const FEC_REORDER_HOLD: Duration = Duration::from_millis(22);
 
 /// 每会话保序缓冲最大暂存包数。
@@ -61,10 +74,18 @@ const MAX_ORDER_QUEUE_PKTS: usize = 256;
 /// 低速/握手期同步镜像至 `STREAM_CMD_UDP` 可靠流备份的每 100ms 包数上限（32 包 / 100ms = 320 pps）。
 const STREAM_MIRROR_PKTS_PER_100MS: u32 = 32;
 
-/// 编译期生成的 $GF(2^8)$（本原多项式 `0x11d`: $x^8 + x^4 + x^3 + x^2 + 1$）逆元表与乘法查表。
+/// 交互式/低速率即时刷出阈值（16 包 / 100ms = 160 pps，覆盖 DNS、游戏小包、探测与 QUIC 握手）。
+const INTERACTIVE_IMMEDIATE_PKTS_PER_100MS: u32 = 16;
+
+/// 编译期生成的 $GF(2^8)$（本原多项式 `0x11d`: $x^8 + x^4 + x^3 + x^2 + 1$）逆元表、标量乘法表与
+/// 4-bit Split-Nibble SIMD 查表（`lo`/`hi` 各 16B，精准匹配 NEON `vqtbl1q_u8` 与 SSSE3 `_mm_shuffle_epi8`）。
 struct GfTables {
     inv: [u8; 256],
     mul: [[u8; 256]; 256],
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    lo: [[u8; 16]; 256],
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    hi: [[u8; 16]; 256],
 }
 
 const fn build_gf_tables() -> GfTables {
@@ -104,7 +125,31 @@ const fn build_gf_tables() -> GfTables {
         r += 1;
     }
 
-    GfTables { inv, mul }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    let (lo, hi) = {
+        let mut lo = [[0u8; 16]; 256];
+        let mut hi = [[0u8; 16]; 256];
+        let mut coeff = 0usize;
+        while coeff < 256 {
+            let mut nib = 0usize;
+            while nib < 16 {
+                lo[coeff][nib] = mul[coeff][nib];
+                hi[coeff][nib] = mul[coeff][nib << 4];
+                nib += 1;
+            }
+            coeff += 1;
+        }
+        (lo, hi)
+    };
+
+    GfTables {
+        inv,
+        mul,
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        lo,
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        hi,
+    }
 }
 
 static GF: GfTables = build_gf_tables();
@@ -127,16 +172,196 @@ fn cauchy_coeff(parity_row: usize, data_col: usize) -> u8 {
 }
 
 #[inline]
+fn xor_slice_in_place(dst: &mut [u8], src: &[u8], n: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{veorq_u8, vld1q_u8, vst1q_u8};
+        let mut i = 0usize;
+        let end = n & !15;
+        unsafe {
+            while i < end {
+                let vd = vld1q_u8(dst.as_ptr().add(i));
+                let vs = vld1q_u8(src.as_ptr().add(i));
+                vst1q_u8(dst.as_mut_ptr().add(i), veorq_u8(vd, vs));
+                i += 16;
+            }
+        }
+        while i < n {
+            dst[i] ^= src[i];
+            i += 1;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128, _mm_xor_si128};
+        let mut i = 0usize;
+        let end = n & !15;
+        unsafe {
+            while i < end {
+                let vd = _mm_loadu_si128(dst.as_ptr().add(i) as *const __m128i);
+                let vs = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+                _mm_storeu_si128(
+                    dst.as_mut_ptr().add(i) as *mut __m128i,
+                    _mm_xor_si128(vd, vs),
+                );
+                i += 16;
+            }
+        }
+        while i < n {
+            dst[i] ^= src[i];
+            i += 1;
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let mut i = 0usize;
+        let end = n & !7;
+        while i < end {
+            let d = u64::from_ne_bytes([
+                dst[i],
+                dst[i + 1],
+                dst[i + 2],
+                dst[i + 3],
+                dst[i + 4],
+                dst[i + 5],
+                dst[i + 6],
+                dst[i + 7],
+            ]);
+            let s = u64::from_ne_bytes([
+                src[i],
+                src[i + 1],
+                src[i + 2],
+                src[i + 3],
+                src[i + 4],
+                src[i + 5],
+                src[i + 6],
+                src[i + 7],
+            ]);
+            dst[i..i + 8].copy_from_slice(&(d ^ s).to_ne_bytes());
+            i += 8;
+        }
+        while i < n {
+            dst[i] ^= src[i];
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn gf_mul_add_ssse3(dst: &mut [u8], src: &[u8], n: usize, coeff: u8) {
+    use core::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_epi16,
+        _mm_storeu_si128, _mm_xor_si128,
+    };
+    let t_lo = _mm_loadu_si128(GF.lo[coeff as usize].as_ptr() as *const __m128i);
+    let t_hi = _mm_loadu_si128(GF.hi[coeff as usize].as_ptr() as *const __m128i);
+    let mask = _mm_set1_epi8(0x0f);
+    let mut i = 0usize;
+    let end = n & !15;
+    while i < end {
+        let vs = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+        let vd = _mm_loadu_si128(dst.as_ptr().add(i) as *const __m128i);
+        let lo_nib = _mm_and_si128(vs, mask);
+        let hi_nib = _mm_and_si128(_mm_srli_epi16::<4>(vs), mask);
+        let prod = _mm_xor_si128(
+            _mm_shuffle_epi8(t_lo, lo_nib),
+            _mm_shuffle_epi8(t_hi, hi_nib),
+        );
+        _mm_storeu_si128(
+            dst.as_mut_ptr().add(i) as *mut __m128i,
+            _mm_xor_si128(vd, prod),
+        );
+        i += 16;
+    }
+    let row = &GF.mul[coeff as usize];
+    while i < n {
+        dst[i] ^= row[src[i] as usize];
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn gf_scale_ssse3(buf: &mut [u8], coeff: u8) {
+    use core::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_epi16,
+        _mm_storeu_si128, _mm_xor_si128,
+    };
+    let n = buf.len();
+    let t_lo = _mm_loadu_si128(GF.lo[coeff as usize].as_ptr() as *const __m128i);
+    let t_hi = _mm_loadu_si128(GF.hi[coeff as usize].as_ptr() as *const __m128i);
+    let mask = _mm_set1_epi8(0x0f);
+    let mut i = 0usize;
+    let end = n & !15;
+    while i < end {
+        let v = _mm_loadu_si128(buf.as_ptr().add(i) as *const __m128i);
+        let lo_nib = _mm_and_si128(v, mask);
+        let hi_nib = _mm_and_si128(_mm_srli_epi16::<4>(v), mask);
+        let prod = _mm_xor_si128(
+            _mm_shuffle_epi8(t_lo, lo_nib),
+            _mm_shuffle_epi8(t_hi, hi_nib),
+        );
+        _mm_storeu_si128(buf.as_mut_ptr().add(i) as *mut __m128i, prod);
+        i += 16;
+    }
+    let row = &GF.mul[coeff as usize];
+    while i < n {
+        buf[i] = row[buf[i] as usize];
+        i += 1;
+    }
+}
+
+#[inline]
 fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
     if coeff == 0 || src.is_empty() {
         return;
     }
     let n = dst.len().min(src.len());
     if coeff == 1 {
-        for (d, &s) in dst[..n].iter_mut().zip(src[..n].iter()) {
-            *d ^= s;
+        xor_slice_in_place(dst, src, n);
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+        };
+        let mut i = 0usize;
+        let end = n & !15;
+        unsafe {
+            let t_lo = vld1q_u8(GF.lo[coeff as usize].as_ptr());
+            let t_hi = vld1q_u8(GF.hi[coeff as usize].as_ptr());
+            let mask = vdupq_n_u8(0x0f);
+            while i < end {
+                let vs = vld1q_u8(src.as_ptr().add(i));
+                let vd = vld1q_u8(dst.as_ptr().add(i));
+                let lo_nib = vandq_u8(vs, mask);
+                let hi_nib = vshrq_n_u8::<4>(vs);
+                let prod = veorq_u8(vqtbl1q_u8(t_lo, lo_nib), vqtbl1q_u8(t_hi, hi_nib));
+                vst1q_u8(dst.as_mut_ptr().add(i), veorq_u8(vd, prod));
+                i += 16;
+            }
         }
-    } else {
+        let row = &GF.mul[coeff as usize];
+        while i < n {
+            dst[i] ^= row[src[i] as usize];
+            i += 1;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("ssse3") {
+            unsafe { gf_mul_add_ssse3(dst, src, n, coeff) };
+            return;
+        }
+        let row = &GF.mul[coeff as usize];
+        for (d, &s) in dst[..n].iter_mut().zip(src[..n].iter()) {
+            *d ^= row[s as usize];
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
         let row = &GF.mul[coeff as usize];
         for (d, &s) in dst[..n].iter_mut().zip(src[..n].iter()) {
             *d ^= row[s as usize];
@@ -153,9 +378,50 @@ fn gf_scale_slice(buf: &mut [u8], coeff: u8) {
         buf.fill(0);
         return;
     }
-    let row = &GF.mul[coeff as usize];
-    for b in buf.iter_mut() {
-        *b = row[*b as usize];
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+        };
+        let n = buf.len();
+        let mut i = 0usize;
+        let end = n & !15;
+        unsafe {
+            let t_lo = vld1q_u8(GF.lo[coeff as usize].as_ptr());
+            let t_hi = vld1q_u8(GF.hi[coeff as usize].as_ptr());
+            let mask = vdupq_n_u8(0x0f);
+            while i < end {
+                let v = vld1q_u8(buf.as_ptr().add(i));
+                let lo_nib = vandq_u8(v, mask);
+                let hi_nib = vshrq_n_u8::<4>(v);
+                let prod = veorq_u8(vqtbl1q_u8(t_lo, lo_nib), vqtbl1q_u8(t_hi, hi_nib));
+                vst1q_u8(buf.as_mut_ptr().add(i), prod);
+                i += 16;
+            }
+        }
+        let row = &GF.mul[coeff as usize];
+        while i < n {
+            buf[i] = row[buf[i] as usize];
+            i += 1;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("ssse3") {
+            unsafe { gf_scale_ssse3(buf, coeff) };
+            return;
+        }
+        let row = &GF.mul[coeff as usize];
+        for b in buf.iter_mut() {
+            *b = row[*b as usize];
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let row = &GF.mul[coeff as usize];
+        for b in buf.iter_mut() {
+            *b = row[*b as usize];
+        }
     }
 }
 
@@ -168,22 +434,43 @@ pub fn compute_max_fec_data_shard_len(max_dgram: usize) -> usize {
 }
 
 #[inline]
-fn partial_parity_count(k: usize) -> usize {
-    match k {
-        0 => 0,
-        1 => 5,
-        2 => 5,
-        3 => 6,
-        4 => 7,
-        _ => FULL_BLOCK_M,
+fn adaptive_partial_parity_count(k: usize, active_m: usize) -> usize {
+    if k == 0 {
+        return 0;
+    }
+    if active_m >= FULL_BLOCK_M {
+        match k {
+            1 => 5,
+            2 => 5,
+            3 => 6,
+            4 => 7,
+            _ => FULL_BLOCK_M,
+        }
+    } else if active_m >= 3 {
+        k.min(active_m).max(2)
+    } else {
+        1
     }
 }
 
-#[derive(Default)]
 struct StripeEncoder {
     active_block_id: u32,
-    data_shards: Vec<Vec<u8>>,
-    staged_parities: VecDeque<Vec<u8>>,
+    shard_bufs: [Vec<u8>; MAX_K],
+    shard_count: usize,
+    first_shard_at: Option<Instant>,
+    staged_parities: VecDeque<Bytes>,
+}
+
+impl Default for StripeEncoder {
+    fn default() -> Self {
+        Self {
+            active_block_id: 0,
+            shard_bufs: std::array::from_fn(|_| Vec::new()),
+            shard_count: 0,
+            first_shard_at: None,
+            staged_parities: VecDeque::with_capacity(MAX_M * 2),
+        }
+    }
 }
 
 struct SessionTxState {
@@ -193,12 +480,21 @@ struct SessionTxState {
     last_active: Instant,
 }
 
-/// 发送端连接级双条带真交织 FEC 编码器（数据分片 0ms 流式直出，双条带校验分片交替编织出包）。
+/// 发送端连接级双条带真交织 FEC 编码器（数据分片 0ms 流式直出，校验分片自适应 `(K, M)` + 交替编织出包）。
 pub struct UdpFecSender {
     stripes: [StripeEncoder; STRIPE_COUNT],
     cur_stripe: usize,
     next_block_id: u32,
     sessions: HashMap<u32, SessionTxState>,
+    tx_slab: BytesMut,
+    scratch_env: Vec<u8>,
+    active_k: usize,
+    active_m: usize,
+    last_obs_sent: u64,
+    last_obs_lost: u64,
+    clean_windows: u8,
+    last_batch_had_interactive: bool,
+    tail_hold_deadline: Option<Instant>,
 }
 
 impl Default for UdpFecSender {
@@ -214,11 +510,80 @@ impl UdpFecSender {
             cur_stripe: 0,
             next_block_id: 1,
             sessions: HashMap::new(),
+            tx_slab: BytesMut::with_capacity(FEC_TX_SLAB_BYTES),
+            scratch_env: Vec::with_capacity(2048),
+            active_k: FULL_BLOCK_K,
+            active_m: FULL_BLOCK_M,
+            last_obs_sent: 0,
+            last_obs_lost: 0,
+            clean_windows: 0,
+            last_batch_had_interactive: false,
+            tail_hold_deadline: None,
         }
     }
 
     pub fn remove_session(&mut self, session_id: u32) {
         self.sessions.remove(&session_id);
+    }
+
+    /// 根据内层 QUIC 真实路径丢包统计动态调整 `(active_k, active_m)`：
+    /// - 冷启动前 96 包及 `>=3.5%` 丢包保持满档 `(K=5, M=8)`，零弱化跨洋高丢包与突发尾丢恢复；
+    /// - 连续两个 64 包窗口零丢包后平滑降至 `(K=8, M=1)`（仅 12.5% 冗余），一旦出现任意新丢包立即上跳。
+    pub fn observe_path_stats(&mut self, sent_pkts: u64, lost_pkts: u64) {
+        if sent_pkts < self.last_obs_sent {
+            self.active_k = FULL_BLOCK_K;
+            self.active_m = FULL_BLOCK_M;
+            self.last_obs_sent = sent_pkts;
+            self.last_obs_lost = lost_pkts;
+            self.clean_windows = 0;
+            return;
+        }
+        // 丢包立即反应（无需等待窗口满 64 包）
+        if lost_pkts > self.last_obs_lost {
+            let new_lost = lost_pkts - self.last_obs_lost;
+            let new_sent = sent_pkts.saturating_sub(self.last_obs_sent).max(1);
+            self.clean_windows = 0;
+            if sent_pkts < 96 || new_lost >= 3 || (new_lost * 1000) / new_sent >= 35 {
+                self.active_k = FULL_BLOCK_K;
+                self.active_m = FULL_BLOCK_M;
+            } else if self.active_m < 3 {
+                self.active_k = 6;
+                self.active_m = 3;
+            }
+        }
+        if sent_pkts.saturating_sub(self.last_obs_sent) < 64 {
+            return;
+        }
+        let d_sent = sent_pkts - self.last_obs_sent;
+        let d_lost = lost_pkts.saturating_sub(self.last_obs_lost);
+        self.last_obs_sent = sent_pkts;
+        self.last_obs_lost = lost_pkts;
+
+        if sent_pkts < 96 {
+            self.active_k = FULL_BLOCK_K;
+            self.active_m = FULL_BLOCK_M;
+            return;
+        }
+        if d_lost == 0 {
+            self.clean_windows = self.clean_windows.saturating_add(1);
+            if self.clean_windows >= 2 {
+                self.active_k = 8;
+                self.active_m = 1;
+            } else {
+                self.active_k = 6;
+                self.active_m = 3;
+            }
+        } else {
+            self.clean_windows = 0;
+            let loss_permille = (d_lost * 1000) / d_sent;
+            if loss_permille >= 35 || d_lost >= 3 {
+                self.active_k = FULL_BLOCK_K;
+                self.active_m = FULL_BLOCK_M;
+            } else {
+                self.active_k = 6;
+                self.active_m = 3;
+            }
+        }
     }
 
     fn alloc_block_id(&mut self) -> u32 {
@@ -230,7 +595,7 @@ impl UdpFecSender {
         id
     }
 
-    fn alloc_seq_and_mirror(&mut self, session_id: u32, now: Instant) -> (u32, bool) {
+    fn alloc_seq_and_mirror(&mut self, session_id: u32, now: Instant) -> (u32, bool, bool) {
         if self.sessions.len() > 2048 {
             self.sessions.retain(|_, st| {
                 now.saturating_duration_since(st.last_active) < Duration::from_secs(120)
@@ -250,11 +615,22 @@ impl UdpFecSender {
         st.window_pkts = st.window_pkts.saturating_add(1);
         let seq = st.next_pkt_seq;
         st.next_pkt_seq = st.next_pkt_seq.wrapping_add(1);
-        (seq, st.window_pkts <= STREAM_MIRROR_PKTS_PER_100MS)
+        (
+            seq,
+            st.window_pkts <= STREAM_MIRROR_PKTS_PER_100MS,
+            st.window_pkts <= INTERACTIVE_IMMEDIATE_PKTS_PER_100MS,
+        )
+    }
+
+    #[inline]
+    fn ensure_tx_slab(&mut self, needed: usize) {
+        if self.tx_slab.capacity() < needed {
+            self.tx_slab.reserve(FEC_TX_SLAB_BYTES.max(needed));
+        }
     }
 
     /// 将单个逻辑 UDP 数据报切分推入交替条带：数据分片立即流式写入 `out_dgrams`（0ms 延迟），
-    /// 满 `K=6` 的条带自动生成校验分片并在双条带齐备时交替编织输出。
+    /// 满 `active_k` 的条带自动生成 `active_m` 个校验分片并在双条带齐备时交替编织输出。
     pub fn push_udp_packet(
         &mut self,
         session_id: u32,
@@ -262,7 +638,7 @@ impl UdpFecSender {
         payload: &[u8],
         max_dgram: usize,
         now: Instant,
-        out_dgrams: &mut Vec<Vec<u8>>,
+        out_dgrams: &mut Vec<Bytes>,
     ) -> Option<(u32, bool)> {
         if payload.len() > u16::MAX as usize {
             return None;
@@ -270,102 +646,170 @@ impl UdpFecSender {
         let max_shard_len = compute_max_fec_data_shard_len(max_dgram);
         let max_slice = max_shard_len.saturating_sub(DATA_SHARD_META_LEN).max(128);
 
-        let mut env = Vec::with_capacity(24 + payload.len());
-        addr.encode(&mut env);
-        env.extend_from_slice(payload);
+        self.scratch_env.clear();
+        addr.encode(&mut self.scratch_env);
+        self.scratch_env.extend_from_slice(payload);
+        let env_len = self.scratch_env.len();
 
-        let frag_cnt = env.len().max(1).div_ceil(max_slice);
+        let frag_cnt = env_len.max(1).div_ceil(max_slice);
         if frag_cnt > 64 {
             return None;
         }
 
-        let (pkt_seq, mirror) = self.alloc_seq_and_mirror(session_id, now);
+        let (pkt_seq, mirror, is_interactive) = self.alloc_seq_and_mirror(session_id, now);
+        if is_interactive {
+            self.last_batch_had_interactive = true;
+        }
+        let target_k = self.active_k.clamp(1, MAX_K);
+        let target_m = self.active_m.clamp(1, MAX_M);
 
         for frag_idx in 0..frag_cnt {
             let start = frag_idx * max_slice;
-            let end = ((frag_idx + 1) * max_slice).min(env.len());
-            let slice = &env[start..end];
-
-            let mut raw_shard = Vec::with_capacity(DATA_SHARD_META_LEN + slice.len());
-            raw_shard.extend_from_slice(&session_id.to_be_bytes());
-            raw_shard.extend_from_slice(&pkt_seq.to_be_bytes());
-            raw_shard.push(frag_idx as u8);
-            raw_shard.push(frag_cnt as u8);
-            raw_shard.extend_from_slice(slice);
+            let end = ((frag_idx + 1) * max_slice).min(env_len);
+            let slice_len = end - start;
 
             let s_idx = self.cur_stripe;
             self.cur_stripe = (self.cur_stripe + 1) % STRIPE_COUNT;
-            if self.stripes[s_idx].data_shards.is_empty() {
+            if self.stripes[s_idx].shard_count == 0 {
                 self.stripes[s_idx].active_block_id = self.alloc_block_id();
+                self.stripes[s_idx].first_shard_at = Some(now);
             }
             let block_id = self.stripes[s_idx].active_block_id;
-            let shard_idx = self.stripes[s_idx].data_shards.len();
+            let shard_idx = self.stripes[s_idx].shard_count;
 
-            // 立即流式输出数据分片（条带 0 与条带 1 在线缆上严格逐包交错！）
-            let mut dgram = Vec::with_capacity(FEC_DATA_HDR_LEN + raw_shard.len());
-            dgram.push(FEC_DGRAM_MAGIC);
-            dgram.extend_from_slice(&block_id.to_be_bytes());
-            dgram.push(FLAG_DATA_SHARD);
-            dgram.push(shard_idx as u8);
-            dgram.extend_from_slice(&raw_shard);
-            out_dgrams.push(dgram);
-
-            self.stripes[s_idx].data_shards.push(raw_shard);
-            if self.stripes[s_idx].data_shards.len() >= FULL_BLOCK_K {
-                self.stage_stripe_parities(s_idx, FULL_BLOCK_M);
+            // 将逻辑分片写入条带预分配复用缓冲（零堆分配）
+            let raw_len = DATA_SHARD_META_LEN + slice_len;
+            {
+                let raw_buf = &mut self.stripes[s_idx].shard_bufs[shard_idx];
+                raw_buf.clear();
+                raw_buf.reserve(raw_len);
+                raw_buf.extend_from_slice(&session_id.to_be_bytes());
+                raw_buf.extend_from_slice(&pkt_seq.to_be_bytes());
+                raw_buf.push(frag_idx as u8);
+                raw_buf.push(frag_cnt as u8);
+                raw_buf.extend_from_slice(&self.scratch_env[start..end]);
             }
-            // 一旦两条带均有待发校验分片（或积压 >= 2 块），立即按 S0, S1, S0, S1... 交替编织刷出！
+
+            // 立即流式输出数据分片至 64 KiB BytesMut Slab（条带 0 与条带 1 严格逐包交错！）
+            let dgram_len = FEC_DATA_HDR_LEN + raw_len;
+            self.ensure_tx_slab(dgram_len);
+            self.tx_slab.extend_from_slice(&[FEC_DGRAM_MAGIC]);
+            self.tx_slab.extend_from_slice(&block_id.to_be_bytes());
+            self.tx_slab
+                .extend_from_slice(&[FLAG_DATA_SHARD, shard_idx as u8]);
+            self.tx_slab
+                .extend_from_slice(&self.stripes[s_idx].shard_bufs[shard_idx]);
+            out_dgrams.push(self.tx_slab.split().freeze());
+
+            self.stripes[s_idx].shard_count += 1;
+            if self.stripes[s_idx].shard_count >= target_k {
+                self.stage_stripe_parities(s_idx, target_m);
+            }
+            // 一旦两条带均有待发校验分片，立即按 S0, S1, S0, S1... 交替编织刷出！
             self.braid_ready_parities(false, out_dgrams);
         }
 
         Some((pkt_seq, mirror))
     }
 
-    /// 批次结束（`WouldBlock`）时立即封口所有未满条带并交替编织刷出全部校验分片（`0.0ms` 驻留延迟）。
-    pub fn flush_pending(&mut self, out_dgrams: &mut Vec<Vec<u8>>) {
+    /// 立即封口所有未满条带并交替编织刷出全部校验分片（`0.0ms` 驻留延迟）。
+    pub fn flush_pending(&mut self, out_dgrams: &mut Vec<Bytes>) {
+        let active_m = self.active_m;
         for s_idx in 0..STRIPE_COUNT {
-            let k = self.stripes[s_idx].data_shards.len();
+            let k = self.stripes[s_idx].shard_count;
             if k > 0 {
-                let m = partial_parity_count(k);
+                let m = adaptive_partial_parity_count(k, active_m);
                 self.stage_stripe_parities(s_idx, m);
             }
         }
         self.braid_ready_parities(true, out_dgrams);
+        self.tail_hold_deadline = None;
+        self.last_batch_had_interactive = false;
+    }
+
+    /// 套接字读至 `WouldBlock` 时的智能收尾：
+    /// - 交互式/低速/冷启动（`<= 160 pps`）：`0.0ms` 立即刷出全部尾块校验包；
+    /// - 高速流式大包（`> 160 pps`，如 H3 QUIC）：数据分片已 0ms 直发，对未满条带保持最多 `0.75ms`
+    ///   微聚合窗口，让下一批包填满整块 `(active_k, active_m)`，彻底消除 `k=1` 6x 校验包放大。
+    pub fn finish_batch_on_would_block(&mut self, now: Instant, out_dgrams: &mut Vec<Bytes>) {
+        self.braid_ready_parities(false, out_dgrams);
+        let earliest = self
+            .stripes
+            .iter()
+            .filter(|s| s.shard_count > 0)
+            .filter_map(|s| s.first_shard_at)
+            .min();
+        let Some(first_at) = earliest else {
+            self.tail_hold_deadline = None;
+            self.last_batch_had_interactive = false;
+            return;
+        };
+        if self.last_batch_had_interactive
+            || now.saturating_duration_since(first_at) >= BULK_TAIL_HOLD
+        {
+            self.flush_pending(out_dgrams);
+        } else {
+            self.tail_hold_deadline = Some(first_at + BULK_TAIL_HOLD);
+        }
+    }
+
+    /// 到期刷出处于 `0.75ms` 微聚合等待中的尾块校验包（由事件循环在 `poll_transmit` 前调用）。
+    pub fn flush_expired_tails(&mut self, now: Instant, out_dgrams: &mut Vec<Bytes>) {
+        if let Some(dl) = self.tail_hold_deadline {
+            if now >= dl {
+                self.flush_pending(out_dgrams);
+            }
+        }
+    }
+
+    /// 返回微聚合尾块刷新的精确唤醒时刻，供 `FineTimer` 定时唤醒。
+    #[inline]
+    pub fn next_flush_deadline(&self) -> Option<Instant> {
+        self.tail_hold_deadline
     }
 
     fn stage_stripe_parities(&mut self, s_idx: usize, m: usize) {
-        let data_shards = std::mem::take(&mut self.stripes[s_idx].data_shards);
+        let k = self.stripes[s_idx].shard_count;
         let block_id = self.stripes[s_idx].active_block_id;
+        self.stripes[s_idx].shard_count = 0;
         self.stripes[s_idx].active_block_id = 0;
-        let k = data_shards.len();
+        self.stripes[s_idx].first_shard_at = None;
         if k == 0 || k > MAX_K {
             return;
         }
         let m = m.clamp(1, MAX_M);
-        let max_raw_len = data_shards.iter().map(|s| s.len()).max().unwrap_or(0);
+        let max_raw_len = self.stripes[s_idx].shard_bufs[..k]
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0);
         let vlen = PARITY_VLEN_HDR + max_raw_len;
+        let total_len = FEC_PARITY_HDR_LEN + vlen;
 
         for p in 0..m {
-            let mut dgram = vec![0u8; FEC_PARITY_HDR_LEN + vlen];
-            dgram[0] = FEC_DGRAM_MAGIC;
-            dgram[1..5].copy_from_slice(&block_id.to_be_bytes());
-            dgram[5] = FLAG_PARITY_SHARD;
-            dgram[6] = k as u8;
-            dgram[7] = m as u8;
-            dgram[8] = p as u8;
-            let parity_buf = &mut dgram[FEC_PARITY_HDR_LEN..];
+            self.ensure_tx_slab(total_len);
+            self.tx_slab.resize(total_len, 0);
+            self.tx_slab[0] = FEC_DGRAM_MAGIC;
+            self.tx_slab[1..5].copy_from_slice(&block_id.to_be_bytes());
+            self.tx_slab[5] = FLAG_PARITY_SHARD;
+            self.tx_slab[6] = k as u8;
+            self.tx_slab[7] = m as u8;
+            self.tx_slab[8] = p as u8;
+            let parity_buf = &mut self.tx_slab[FEC_PARITY_HDR_LEN..total_len];
 
-            for (j, raw) in data_shards.iter().enumerate() {
+            for j in 0..k {
+                let raw = &self.stripes[s_idx].shard_bufs[j];
                 let coeff = cauchy_coeff(p, j);
                 let len_bytes = (raw.len() as u16).to_be_bytes();
                 gf_mul_add_slice(&mut parity_buf[..2], &len_bytes, coeff);
                 gf_mul_add_slice(&mut parity_buf[2..2 + raw.len()], raw, coeff);
             }
-            self.stripes[s_idx].staged_parities.push_back(dgram);
+            let frozen = self.tx_slab.split().freeze();
+            self.stripes[s_idx].staged_parities.push_back(frozen);
         }
     }
 
-    fn braid_ready_parities(&mut self, force_all: bool, out_dgrams: &mut Vec<Vec<u8>>) {
+    fn braid_ready_parities(&mut self, force_all: bool, out_dgrams: &mut Vec<Bytes>) {
         while !self.stripes[0].staged_parities.is_empty()
             && !self.stripes[1].staged_parities.is_empty()
         {
@@ -376,9 +820,10 @@ impl UdpFecSender {
                 out_dgrams.push(p1);
             }
         }
+        let max_staged = self.active_m.max(1);
         if force_all
-            || self.stripes[0].staged_parities.len() > FULL_BLOCK_M
-            || self.stripes[1].staged_parities.len() > FULL_BLOCK_M
+            || self.stripes[0].staged_parities.len() > max_staged
+            || self.stripes[1].staged_parities.len() > max_staged
         {
             loop {
                 let mut any = false;
@@ -396,26 +841,55 @@ impl UdpFecSender {
     }
 }
 
-#[derive(Default)]
 struct RxBlockSlot {
     block_id: u32,
     k: u8,
     m: u8,
     completed: bool,
     parity_vlen: usize,
-    data_shards: [Option<Vec<u8>>; MAX_K],
-    parity_shards: [Option<Vec<u8>>; MAX_M],
+    data_present: u8,
+    parity_present: u8,
+    data_bufs: [Vec<u8>; MAX_K],
+    parity_bufs: [Vec<u8>; MAX_M],
+}
+
+impl Default for RxBlockSlot {
+    fn default() -> Self {
+        Self {
+            block_id: 0,
+            k: 0,
+            m: 0,
+            completed: false,
+            parity_vlen: 0,
+            data_present: 0,
+            parity_present: 0,
+            data_bufs: std::array::from_fn(|_| Vec::new()),
+            parity_bufs: std::array::from_fn(|_| Vec::new()),
+        }
+    }
 }
 
 impl RxBlockSlot {
+    #[inline]
+    fn has_data(&self, idx: usize) -> bool {
+        (self.data_present & (1u8 << idx)) != 0
+    }
+
+    #[inline]
+    fn has_parity(&self, idx: usize) -> bool {
+        (self.parity_present & (1u8 << idx)) != 0
+    }
+
+    /// 复用已分配的 `Vec<u8>` 容量，仅清零位图标记（消除每 128 块释放/重分配 16 个分片缓冲）。
+    #[inline]
     fn reset(&mut self, block_id: u32) {
         self.block_id = block_id;
         self.k = 0;
         self.m = 0;
         self.completed = false;
         self.parity_vlen = 0;
-        self.data_shards.fill(None);
-        self.parity_shards.fill(None);
+        self.data_present = 0;
+        self.parity_present = 0;
     }
 }
 
@@ -423,7 +897,35 @@ struct FragEntry {
     created_at: Instant,
     frag_cnt: u8,
     got_cnt: u8,
-    parts: Vec<Option<Vec<u8>>>,
+    /// 快速路径内联槽位（1350B QUIC 报文固定 2 分片，100% 命中内联零堆分配）。
+    inline_parts: [Option<Vec<u8>>; 4],
+    overflow_parts: Option<Vec<Option<Vec<u8>>>>,
+}
+
+impl FragEntry {
+    fn new(created_at: Instant, frag_cnt: u8) -> Self {
+        let overflow_parts = if frag_cnt > 4 {
+            Some(vec![None; frag_cnt as usize])
+        } else {
+            None
+        };
+        Self {
+            created_at,
+            frag_cnt,
+            got_cnt: 0,
+            inline_parts: [None, None, None, None],
+            overflow_parts,
+        }
+    }
+
+    #[inline]
+    fn part_slot_mut(&mut self, idx: usize) -> &mut Option<Vec<u8>> {
+        if let Some(ref mut ov) = self.overflow_parts {
+            &mut ov[idx]
+        } else {
+            &mut self.inline_parts[idx]
+        }
+    }
 }
 
 /// 4096 包滑窗位图去重器（每会话仅 512B 内存，精准过滤 FEC 与 `STREAM_CMD_UDP` 备份双路重包）。
@@ -525,12 +1027,16 @@ pub struct DeliveredUdpPkt {
     pub payload: Vec<u8>,
 }
 
-/// 接收端连接级 FEC 解码 + 分片重组 + `18ms` 保序去重器。
+/// 接收端连接级 FEC 解码 + 分片重组 + `22ms` 保序去重器（带零分配缓冲复池与高斯消元 Scratch）。
 pub struct UdpFecReceiver {
     ring: Vec<RxBlockSlot>,
     frags: HashMap<(u32, u32), FragEntry>,
     frag_fifo: VecDeque<(u32, u32, Instant)>,
     sessions: HashMap<u32, SessionOrderState>,
+    rhs_scratch: [Vec<u8>; MAX_K],
+    piv_scratch: Vec<u8>,
+    reasm_scratch: Vec<u8>,
+    buf_pool: Vec<Vec<u8>>,
 }
 
 impl Default for UdpFecReceiver {
@@ -550,6 +1056,48 @@ impl UdpFecReceiver {
             frags: HashMap::new(),
             frag_fifo: VecDeque::new(),
             sessions: HashMap::new(),
+            rhs_scratch: std::array::from_fn(|_| Vec::new()),
+            piv_scratch: Vec::with_capacity(1200),
+            reasm_scratch: Vec::with_capacity(2048),
+            buf_pool: Vec::with_capacity(64),
+        }
+    }
+
+    #[inline]
+    fn take_buf_from(&mut self, src: &[u8]) -> Vec<u8> {
+        let mut buf = self
+            .buf_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(src.len().max(1536)));
+        buf.clear();
+        buf.extend_from_slice(src);
+        buf
+    }
+
+    #[inline]
+    fn return_buf(&mut self, mut buf: Vec<u8>) {
+        if self.buf_pool.len() < MAX_RX_BUF_POOL && buf.capacity() <= MAX_POOLED_BUF_CAP {
+            buf.clear();
+            self.buf_pool.push(buf);
+        }
+    }
+
+    fn recycle_frag_entry(&mut self, entry: FragEntry) {
+        if let Some(ov) = entry.overflow_parts {
+            for p in ov.into_iter().flatten() {
+                self.return_buf(p);
+            }
+        } else {
+            for p in entry.inline_parts.into_iter().flatten() {
+                self.return_buf(p);
+            }
+        }
+    }
+
+    /// 消费端发完 `DeliveredUdpPkt` 后归还 `payload` 缓冲至复池，消除接收热路径逐包堆分配。
+    pub fn recycle_delivered(&mut self, delivered: &mut Vec<DeliveredUdpPkt>) {
+        for d in delivered.drain(..) {
+            self.return_buf(d.payload);
         }
     }
 
@@ -595,8 +1143,11 @@ impl UdpFecReceiver {
                 let Some(slot_idx) = self.ensure_slot(block_id) else {
                     return;
                 };
-                if self.ring[slot_idx].data_shards[shard_idx].is_none() {
-                    self.ring[slot_idx].data_shards[shard_idx] = Some(body.to_vec());
+                if !self.ring[slot_idx].has_data(shard_idx) {
+                    let buf = &mut self.ring[slot_idx].data_bufs[shard_idx];
+                    buf.clear();
+                    buf.extend_from_slice(body);
+                    self.ring[slot_idx].data_present |= 1u8 << shard_idx;
                     self.on_raw_data_shard(body, now, out_delivered);
                 }
                 self.try_reconstruct_slot(slot_idx, now, out_delivered);
@@ -628,8 +1179,11 @@ impl UdpFecReceiver {
                 {
                     return;
                 }
-                if self.ring[slot_idx].parity_shards[p_idx].is_none() {
-                    self.ring[slot_idx].parity_shards[p_idx] = Some(body.to_vec());
+                if !self.ring[slot_idx].has_parity(p_idx) {
+                    let buf = &mut self.ring[slot_idx].parity_bufs[p_idx];
+                    buf.clear();
+                    buf.extend_from_slice(body);
+                    self.ring[slot_idx].parity_present |= 1u8 << p_idx;
                 }
                 self.try_reconstruct_slot(slot_idx, now, out_delivered);
             }
@@ -652,7 +1206,7 @@ impl UdpFecReceiver {
         let mut missing_data = [0usize; MAX_K];
         let mut n_missing = 0usize;
         for j in 0..k {
-            if self.ring[slot_idx].data_shards[j].is_none() {
+            if !self.ring[slot_idx].has_data(j) {
                 missing_data[n_missing] = j;
                 n_missing += 1;
             }
@@ -665,7 +1219,7 @@ impl UdpFecReceiver {
         let mut used_parities = [0usize; MAX_K];
         let mut n_par = 0usize;
         for p in 0..m {
-            if self.ring[slot_idx].parity_shards[p].is_some() {
+            if self.ring[slot_idx].has_parity(p) {
                 used_parities[n_par] = p;
                 n_par += 1;
                 if n_par == n_missing {
@@ -684,30 +1238,42 @@ impl UdpFecReceiver {
         }
         let max_raw_len = vlen - PARITY_VLEN_HDR;
 
-        let mut rhs: Vec<Vec<u8>> = Vec::with_capacity(n_missing);
+        // 借用解耦：以零堆分配方式移出预分配 rhs_scratch，消元并交付后完整归还容量
+        let mut rhs = std::mem::replace(&mut self.rhs_scratch, std::array::from_fn(|_| Vec::new()));
         let mut mat = [[0u8; MAX_K]; MAX_K];
 
-        for eq in 0..n_missing {
-            let p = used_parities[eq];
-            let mut row_rhs = self.ring[slot_idx].parity_shards[p]
-                .as_ref()
-                .unwrap()
-                .clone();
-            for j in 0..k {
-                if let Some(ref known_raw) = self.ring[slot_idx].data_shards[j] {
-                    if known_raw.len() > max_raw_len {
-                        return;
+        let mut invalid = false;
+        {
+            let slot = &self.ring[slot_idx];
+            for eq in 0..n_missing {
+                let p = used_parities[eq];
+                let row_rhs = &mut rhs[eq];
+                row_rhs.clear();
+                row_rhs.extend_from_slice(&slot.parity_bufs[p]);
+                for j in 0..k {
+                    if slot.has_data(j) {
+                        let known_raw = &slot.data_bufs[j];
+                        if known_raw.len() > max_raw_len {
+                            invalid = true;
+                            break;
+                        }
+                        let coeff = cauchy_coeff(p, j);
+                        let len_be = (known_raw.len() as u16).to_be_bytes();
+                        gf_mul_add_slice(&mut row_rhs[..2], &len_be, coeff);
+                        gf_mul_add_slice(&mut row_rhs[2..2 + known_raw.len()], known_raw, coeff);
                     }
-                    let coeff = cauchy_coeff(p, j);
-                    let len_be = (known_raw.len() as u16).to_be_bytes();
-                    gf_mul_add_slice(&mut row_rhs[..2], &len_be, coeff);
-                    gf_mul_add_slice(&mut row_rhs[2..2 + known_raw.len()], known_raw, coeff);
+                }
+                if invalid {
+                    break;
+                }
+                for col in 0..n_missing {
+                    mat[eq][col] = cauchy_coeff(p, missing_data[col]);
                 }
             }
-            for col in 0..n_missing {
-                mat[eq][col] = cauchy_coeff(p, missing_data[col]);
-            }
-            rhs.push(row_rhs);
+        }
+        if invalid {
+            self.rhs_scratch = rhs;
+            return;
         }
 
         for piv in 0..n_missing {
@@ -716,6 +1282,7 @@ impl UdpFecReceiver {
                 swap_r += 1;
             }
             if swap_r == n_missing {
+                self.rhs_scratch = rhs;
                 return;
             }
             if swap_r != piv {
@@ -728,14 +1295,15 @@ impl UdpFecReceiver {
             }
             gf_scale_slice(&mut rhs[piv], inv_diag);
 
-            let piv_rhs = rhs[piv].clone();
+            self.piv_scratch.clear();
+            self.piv_scratch.extend_from_slice(&rhs[piv]);
             for r in 0..n_missing {
                 if r != piv && mat[r][piv] != 0 {
                     let factor = mat[r][piv];
                     for c in piv..n_missing {
                         mat[r][c] ^= gf_mul(factor, mat[piv][c]);
                     }
-                    gf_mul_add_slice(&mut rhs[r], &piv_rhs, factor);
+                    gf_mul_add_slice(&mut rhs[r], &self.piv_scratch, factor);
                 }
             }
         }
@@ -747,6 +1315,7 @@ impl UdpFecReceiver {
                 self.on_raw_data_shard(&vbuf[2..2 + raw_len], now, out_delivered);
             }
         }
+        self.rhs_scratch = rhs;
     }
 
     fn on_raw_data_shard(
@@ -770,19 +1339,13 @@ impl UdpFecReceiver {
 
         if frag_cnt == 1 {
             if let Ok(Some((addr, alen))) = TargetAddr::decode(slice) {
-                self.accept_logical_pkt(
-                    session_id,
-                    pkt_seq,
-                    addr,
-                    slice[alen..].to_vec(),
-                    now,
-                    out_delivered,
-                );
+                let pay = self.take_buf_from(&slice[alen..]);
+                self.accept_logical_pkt(session_id, pkt_seq, addr, pay, now, out_delivered);
             }
             return;
         }
 
-        // O(1) 摊还清理过期分片
+        // O(1) 摊还清理过期分片并归池缓冲
         while let Some(&(old_sid, old_seq, ts)) = self.frag_fifo.front() {
             if self.frags.len() <= MAX_PKT_FRAG_ENTRIES
                 && now.saturating_duration_since(ts) <= PKT_FRAG_TTL
@@ -795,54 +1358,79 @@ impl UdpFecReceiver {
                 .get(&(old_sid, old_seq))
                 .is_some_and(|e| e.created_at == ts)
             {
-                self.frags.remove(&(old_sid, old_seq));
+                if let Some(old_entry) = self.frags.remove(&(old_sid, old_seq)) {
+                    self.recycle_frag_entry(old_entry);
+                }
             }
         }
 
         let key = (session_id, pkt_seq);
+        let needs_store = match self.frags.get(&key) {
+            Some(e) if e.frag_cnt != frag_cnt => {
+                if let Some(bad) = self.frags.remove(&key) {
+                    self.recycle_frag_entry(bad);
+                }
+                return;
+            }
+            Some(e) => {
+                if let Some(ref ov) = e.overflow_parts {
+                    ov[frag_idx as usize].is_none()
+                } else {
+                    e.inline_parts[frag_idx as usize].is_none()
+                }
+            }
+            None => true,
+        };
+        let frag_buf = if needs_store {
+            Some(self.take_buf_from(slice))
+        } else {
+            None
+        };
         let entry = self.frags.entry(key).or_insert_with(|| {
             self.frag_fifo.push_back((session_id, pkt_seq, now));
-            FragEntry {
-                created_at: now,
-                frag_cnt,
-                got_cnt: 0,
-                parts: vec![None; frag_cnt as usize],
-            }
+            FragEntry::new(now, frag_cnt)
         });
-        if entry.frag_cnt != frag_cnt {
-            self.frags.remove(&key);
-            return;
-        }
-        let slot = &mut entry.parts[frag_idx as usize];
-        if slot.is_none() {
-            *slot = Some(slice.to_vec());
-            entry.got_cnt += 1;
+        if let Some(buf) = frag_buf {
+            let slot = entry.part_slot_mut(frag_idx as usize);
+            if slot.is_none() {
+                *slot = Some(buf);
+                entry.got_cnt += 1;
+            } else {
+                self.return_buf(buf);
+                return;
+            }
         }
         if entry.got_cnt == entry.frag_cnt {
-            let completed = self.frags.remove(&key).unwrap();
-            let total_len: usize = completed
-                .parts
-                .iter()
-                .map(|p| p.as_ref().map_or(0, |v| v.len()))
-                .sum();
-            let mut env = Vec::with_capacity(total_len);
-            for p in completed.parts.into_iter().flatten() {
-                env.extend_from_slice(&p);
+            let mut completed = self.frags.remove(&key).unwrap();
+            self.reasm_scratch.clear();
+            if let Some(ref mut ov) = completed.overflow_parts {
+                for p in ov.iter_mut() {
+                    if let Some(v) = p.take() {
+                        self.reasm_scratch.extend_from_slice(&v);
+                        self.return_buf(v);
+                    }
+                }
+            } else {
+                for p in completed.inline_parts.iter_mut() {
+                    if let Some(v) = p.take() {
+                        self.reasm_scratch.extend_from_slice(&v);
+                        self.return_buf(v);
+                    }
+                }
             }
-            if let Ok(Some((addr, alen))) = TargetAddr::decode(&env) {
-                self.accept_logical_pkt(
-                    session_id,
-                    pkt_seq,
-                    addr,
-                    env[alen..].to_vec(),
-                    now,
-                    out_delivered,
-                );
+            let decoded = TargetAddr::decode(&self.reasm_scratch).ok().flatten();
+            if let Some((addr, alen)) = decoded {
+                let mut pay = self.buf_pool.pop().unwrap_or_else(|| {
+                    Vec::with_capacity(self.reasm_scratch.len().saturating_sub(alen).max(1536))
+                });
+                pay.clear();
+                pay.extend_from_slice(&self.reasm_scratch[alen..]);
+                self.accept_logical_pkt(session_id, pkt_seq, addr, pay, now, out_delivered);
             }
         }
     }
 
-    /// 统一接收来自 0-RTT FEC 或 `STREAM_CMD_UDP` 兜底流的逻辑包，执行 4096 包去重与 `18ms` 微乱序保序投递。
+    /// 统一接收来自 0-RTT FEC 或 `STREAM_CMD_UDP` 兜底流的逻辑包，执行 4096 包去重与 `22ms` 微乱序保序投递。
     pub fn accept_logical_pkt(
         &mut self,
         session_id: u32,
@@ -863,8 +1451,9 @@ impl UdpFecReceiver {
             .or_insert_with(|| SessionOrderState::new(now));
         st.last_active = now;
 
-        // 1) 去重：若另一通道（FEC 或 Stream）已先投递该包，则静默忽略
+        // 1) 去重：若另一通道（FEC 或 Stream）已先投递该包，则静默归池忽略
         if !st.dedup.mark_if_new(pkt_seq) {
+            self.return_buf(payload);
             return;
         }
 
@@ -898,7 +1487,7 @@ impl UdpFecReceiver {
             st.next_expected = Some(cur);
             st.gap_since = st.buffered.values().map(|(_, _, t)| *t).min();
         } else if diff < 2048 {
-            // 超前到达（等待前序包 FEC 恢复或 10ms 外层乱序归位）
+            // 超前到达（等待前序包 FEC 恢复或外层乱序归位）
             st.buffered.insert(pkt_seq, (addr, payload, now));
             if st.gap_since.is_none() {
                 st.gap_since = Some(now);
@@ -908,7 +1497,7 @@ impl UdpFecReceiver {
                 Self::advance_to_first_buffered(session_id, st, out_delivered);
             }
         } else {
-            // 超过 18ms 保序窗口后经 STREAM_CMD_UDP 迟到补齐的包：对于 DNS/小包直接补投确保 100% 零丢包
+            // 超过保序窗口后经 STREAM_CMD_UDP 迟到补齐的包：直接补投确保 100% 零丢包
             out_delivered.push(DeliveredUdpPkt {
                 session_id,
                 addr,
@@ -939,7 +1528,7 @@ impl UdpFecReceiver {
         st.gap_since = st.buffered.values().map(|(_, _, t)| *t).min();
     }
 
-    /// 推进所有已达 `18ms` 保序等待上限的会话，确保交互尾延迟绝不被空洞阻塞。
+    /// 推进所有已达 `22ms` 保序等待上限的会话，确保交互尾延迟绝不被空洞阻塞。
     pub fn drain_expired_reorders(
         &mut self,
         now: Instant,
@@ -955,7 +1544,7 @@ impl UdpFecReceiver {
         }
     }
 
-    /// 返回最近的 `18ms` 保序刷新截止时刻，供 `mio::Poll` / `FineTimer` 精准唤醒。
+    /// 返回最近的 `22ms` 保序刷新截止时刻，供 `mio::Poll` / `FineTimer` 精准唤醒。
     pub fn next_reorder_deadline(&self) -> Option<Instant> {
         self.sessions
             .values()
@@ -970,13 +1559,54 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
+    fn test_gf_simd_matches_scalar_all_coeffs_and_alignments() {
+        let lengths = [0usize, 1, 3, 7, 15, 16, 17, 31, 32, 63, 257, 1058];
+        for &len in &lengths {
+            let src_raw: Vec<u8> = (0..len + 5).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+            let dst_init: Vec<u8> = (0..len + 5).map(|i| ((i * 41 + 97) & 0xFF) as u8).collect();
+
+            for offset in 0..=3usize {
+                let src = &src_raw[offset..offset + len];
+                for coeff in 0..=255u8 {
+                    // 1) gf_mul_add_slice
+                    let mut simd_dst = dst_init[offset..offset + len].to_vec();
+                    let mut ref_dst = simd_dst.clone();
+                    gf_mul_add_slice(&mut simd_dst, src, coeff);
+                    let row = &GF.mul[coeff as usize];
+                    for (d, &s) in ref_dst.iter_mut().zip(src.iter()) {
+                        *d ^= row[s as usize];
+                    }
+                    assert_eq!(
+                        simd_dst, ref_dst,
+                        "gf_mul_add_slice mismatch len={} off={} coeff={}",
+                        len, offset, coeff
+                    );
+
+                    // 2) gf_scale_slice
+                    let mut simd_scale = src.to_vec();
+                    let mut ref_scale = src.to_vec();
+                    gf_scale_slice(&mut simd_scale, coeff);
+                    for b in &mut ref_scale {
+                        *b = row[*b as usize];
+                    }
+                    assert_eq!(
+                        simd_scale, ref_scale,
+                        "gf_scale_slice mismatch len={} off={} coeff={}",
+                        len, offset, coeff
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_cauchy_fec_recovers_arbitrary_losses_and_variable_lengths() {
         let now = Instant::now();
         let mut tx = UdpFecSender::new();
         let mut rx = UdpFecReceiver::new();
         let dst = TargetAddr::V4(Ipv4Addr::new(8, 8, 8, 8), 443);
 
-        // 构造 6 个长度迥异的包（含 1B、52B DNS、1350B QUIC 大包分片）并丢弃每条带中整整 6 个分片（含数据+校验混合丢失）
+        // 构造 9 个长度迥异的包（含 1B、52B DNS、1350B QUIC 大包分片）并丢弃连续 12 个外层分片
         let sizes = [1usize, 52, 333, 999, 1350, 777, 64, 1350, 1200];
         let mut dgrams = Vec::new();
         let mut expected = Vec::new();
@@ -990,7 +1620,7 @@ mod tests {
         }
         tx.flush_pending(&mut dgrams);
 
-        // 模拟连续 11 个外层报文被路由器尾丢弃黑洞吞噬！
+        // 模拟连续 12 个外层报文被路由器尾丢弃黑洞吞噬！
         let mut delivered = Vec::new();
         for (i, dg) in dgrams.iter().enumerate() {
             if (2..14).contains(&i) {
@@ -1003,13 +1633,30 @@ mod tests {
         assert_eq!(
             delivered.len(),
             expected.len(),
-            "2-stripe (6,6) FEC must absorb 12 consecutive dropped outer packets with 0 loss"
+            "2-stripe FEC must absorb 12 consecutive dropped outer packets with 0 loss"
         );
         for (got, exp) in delivered.iter().zip(expected.iter()) {
             assert_eq!(got.session_id, 7);
             assert_eq!(got.addr, dst);
             assert_eq!(&got.payload, exp);
         }
+    }
+
+    #[test]
+    fn test_fec_adaptive_km_clean_to_loss_escalation() {
+        let mut tx = UdpFecSender::new();
+        assert_eq!((tx.active_k, tx.active_m), (5, 8));
+        // 冷启动前 96 包保持满档 (5, 8)
+        tx.observe_path_stats(64, 0);
+        assert_eq!((tx.active_k, tx.active_m), (5, 8));
+        // 连续两个零丢包窗口降档至 (8, 1)
+        tx.observe_path_stats(128, 0);
+        assert_eq!((tx.active_k, tx.active_m), (6, 3));
+        tx.observe_path_stats(192, 0);
+        assert_eq!((tx.active_k, tx.active_m), (8, 1));
+        // 一旦出现 3 包突发丢包立即回跳满档 (5, 8)
+        tx.observe_path_stats(200, 3);
+        assert_eq!((tx.active_k, tx.active_m), (5, 8));
     }
 
     #[test]
@@ -1023,7 +1670,7 @@ mod tests {
         rx.accept_logical_pkt(1, 0, dst.clone(), vec![10], t0, &mut out);
         assert_eq!(out.len(), 1);
 
-        // seq=2 先于 seq=1 到达 -> 暂存等待最多 18ms
+        // seq=2 先于 seq=1 到达 -> 暂存等待最多 22ms
         rx.accept_logical_pkt(
             1,
             2,

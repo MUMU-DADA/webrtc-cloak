@@ -280,7 +280,8 @@ struct QuicTunnel {
     quic_windows: ProxyQuicWindows,
     quic: Option<InnerQuicConn>,
     last_quic_attempt: Option<Instant>,
-    rx_queue: VecDeque<Vec<u8>>,
+    rx_queue: VecDeque<BytesMut>,
+    rx_slab: BytesMut,
     pending_close_tx: VecDeque<Vec<u8>>,
     tx_batch: Option<UdpSendBatch>,
     more_tx_pending: bool,
@@ -336,6 +337,7 @@ impl QuicTunnel {
             quic: None,
             last_quic_attempt: None,
             rx_queue: VecDeque::with_capacity(64),
+            rx_slab: BytesMut::with_capacity(64 * 1024),
             pending_close_tx: VecDeque::with_capacity(8),
             tx_batch,
             more_tx_pending: false,
@@ -453,6 +455,12 @@ pub(crate) struct ProxyClientEngine {
     tx_scratch: Vec<u8>,
     io_buf: Vec<u8>,
     udp_buf: Vec<u8>,
+    scratch_fec_dgrams: Vec<Bytes>,
+    scratch_mirror_buf: Vec<u8>,
+    scratch_fec_delivered: Vec<DeliveredUdpPkt>,
+    scratch_udp_tx_pkt: Vec<u8>,
+    scratch_resp_buf: Vec<u8>,
+    scratch_quic_events: Vec<QuicEvent>,
     total_streams_opened: u64,
     total_udp_tx: u64,
     total_udp_rx: u64,
@@ -589,6 +597,12 @@ impl ProxyClientEngine {
             tx_scratch: Vec::with_capacity(2048),
             io_buf: vec![0u8; 64 * 1024],
             udp_buf: vec![0u8; 65_536],
+            scratch_fec_dgrams: Vec::with_capacity(64),
+            scratch_mirror_buf: Vec::with_capacity(2048),
+            scratch_fec_delivered: Vec::with_capacity(32),
+            scratch_udp_tx_pkt: Vec::with_capacity(2048),
+            scratch_resp_buf: Vec::with_capacity(256),
+            scratch_quic_events: Vec::with_capacity(32),
             total_streams_opened: 0,
             total_udp_tx: 0,
             total_udp_rx: 0,
@@ -729,12 +743,13 @@ impl ProxyClientEngine {
         }
     }
 
-    /// 外层 `ClientWorker` 解密下行的 SRTP 数据包后零回环直递本方法。
+    /// 外层 `ClientWorker` 解密下行的 SRTP 数据包后零回环直递本方法（从 64KiB Slab 切分，消除二次拷贝）。
     #[inline]
     pub(crate) fn on_tunnel_datagram(&mut self, payload: &[u8]) {
         if !payload.is_empty() {
             if let Some(t) = self.tunnels.get_mut(self.rx_dispatch_tunnel_id) {
-                t.rx_queue.push_back(payload.to_vec());
+                let bm = super::carve_bytes_mut(&mut t.rx_slab, payload);
+                t.rx_queue.push_back(bm);
             }
         }
     }
@@ -1748,24 +1763,31 @@ impl ProxyClientEngine {
         }
     }
 
-    fn deliver_udp_to_local_client(&mut self, delivered: Vec<DeliveredUdpPkt>) {
-        if delivered.is_empty() {
+    fn deliver_scratch_udp_to_local_client(&mut self, tid: u64) {
+        if self.scratch_fec_delivered.is_empty() {
             return;
         }
-        let mut pkt = Vec::with_capacity(2048);
-        for d in delivered {
+        let mut delivered = std::mem::take(&mut self.scratch_fec_delivered);
+        for d in &delivered {
             if let Some(sess) = self.udp_sessions.get(&d.session_id) {
                 if let Some(peer) = sess.client_peer {
-                    pkt.clear();
-                    pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
-                    d.addr.encode(&mut pkt);
-                    pkt.extend_from_slice(&d.payload);
-                    if sess.sock.send_to(&pkt, peer).is_ok() {
+                    self.scratch_udp_tx_pkt.clear();
+                    self.scratch_udp_tx_pkt
+                        .extend_from_slice(&[0x00, 0x00, 0x00]);
+                    d.addr.encode(&mut self.scratch_udp_tx_pkt);
+                    self.scratch_udp_tx_pkt.extend_from_slice(&d.payload);
+                    if sess.sock.send_to(&self.scratch_udp_tx_pkt, peer).is_ok() {
                         self.total_udp_rx += 1;
                     }
                 }
             }
         }
+        if let Some(ref mut q) = self.tunnels.get_mut(tid).and_then(|t| t.quic.as_mut()) {
+            q.fec_rx.recycle_delivered(&mut delivered);
+        } else {
+            delivered.clear();
+        }
+        self.scratch_fec_delivered = delivered;
     }
 
     fn handle_local_udp_readable_fec(&mut self, session_id: u32, now: Instant) {
@@ -1785,12 +1807,27 @@ impl ProxyClientEngine {
             return;
         }
 
-        let mut pkts: Vec<(TargetAddr, Vec<u8>)> = Vec::new();
+        let primary_tid = self.tunnels.primary.id;
+        let inner_mtu = self.tunnels.primary.inner_mtu;
+        self.scratch_fec_dgrams.clear();
+        self.scratch_mirror_buf.clear();
+        let mut can_mirror_stream = false;
         let mut hit_would_block = true;
-        if let Some(sess) = self.udp_sessions.get_mut(&session_id) {
+        let mut read_cnt = 0usize;
+
+        if let (Some(sess), Some(ref mut q)) = (
+            self.udp_sessions.get_mut(&session_id),
+            self.tunnels.primary.quic.as_mut(),
+        ) {
+            let max_dgram = q
+                .conn
+                .datagrams()
+                .max_size()
+                .unwrap_or(inner_mtu.saturating_sub(48) as usize);
+            can_mirror_stream = q.udp_stream_cap;
             hit_would_block = false;
             let mut transient_errs = 0usize;
-            while pkts.len() < 128 {
+            while read_cnt < 128 {
                 let (n, src) = match sess.sock.recv_from(&mut self.udp_buf) {
                     Ok(v) => v,
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -1817,7 +1854,33 @@ impl ProxyClientEngine {
                 }
                 sess.client_peer = Some(src);
                 if let Ok(Some((dst, alen))) = TargetAddr::decode(&self.udp_buf[3..n]) {
-                    pkts.push((dst, self.udp_buf[3 + alen..n].to_vec()));
+                    read_cnt += 1;
+                    let payload = &self.udp_buf[3 + alen..n];
+                    if let Some((pkt_seq, mirror)) = q.fec_tx.push_udp_packet(
+                        session_id,
+                        &dst,
+                        payload,
+                        max_dgram,
+                        now,
+                        &mut self.scratch_fec_dgrams,
+                    ) {
+                        self.total_udp_tx += 1;
+                        if mirror && can_mirror_stream {
+                            encode_udp_stream_frame(
+                                pkt_seq,
+                                &dst,
+                                payload,
+                                &mut self.scratch_mirror_buf,
+                            );
+                        }
+                    }
+                }
+            }
+            if read_cnt > 0 {
+                q.fec_tx
+                    .finish_batch_on_would_block(now, &mut self.scratch_fec_dgrams);
+                for dg in self.scratch_fec_dgrams.drain(..) {
+                    let _ = q.conn.datagrams().send(dg, false);
                 }
             }
         }
@@ -1827,46 +1890,12 @@ impl ProxyClientEngine {
         {
             self.deferred_udp_reads.push_back(session_id);
         }
-        if pkts.is_empty() {
+        if read_cnt == 0 {
             return;
         }
 
-        let primary_tid = self.tunnels.primary.id;
-        let inner_mtu = self.tunnels.primary.inner_mtu;
-        let mut fec_dgrams = Vec::with_capacity(pkts.len() * 3 + 8);
-        let mut mirror_buf = Vec::new();
-        let mut can_mirror_stream = false;
-
-        if let Some(ref mut q) = self.tunnels.primary.quic {
-            let max_dgram = q
-                .conn
-                .datagrams()
-                .max_size()
-                .unwrap_or(inner_mtu.saturating_sub(48) as usize);
-            can_mirror_stream = q.udp_stream_cap;
-            for (dst, payload) in &pkts {
-                if let Some((pkt_seq, mirror)) = q.fec_tx.push_udp_packet(
-                    session_id,
-                    dst,
-                    payload,
-                    max_dgram,
-                    now,
-                    &mut fec_dgrams,
-                ) {
-                    self.total_udp_tx += 1;
-                    if mirror && can_mirror_stream {
-                        encode_udp_stream_frame(pkt_seq, dst, payload, &mut mirror_buf);
-                    }
-                }
-            }
-            q.fec_tx.flush_pending(&mut fec_dgrams);
-            for dg in fec_dgrams {
-                let _ = q.conn.datagrams().send(Bytes::from(dg), false);
-            }
-        }
-
         // 低速/交互式流量（<= 320 pps）额外非阻塞镜像写入 STREAM_CMD_UDP，保障 800ms 全黑洞 100% 恢复
-        if !mirror_buf.is_empty() && can_mirror_stream {
+        if !self.scratch_mirror_buf.is_empty() && can_mirror_stream {
             let need_open = self
                 .udp_sessions
                 .get(&session_id)
@@ -1900,7 +1929,8 @@ impl ProxyClientEngine {
             ) {
                 if let Some((t_id, s_id)) = sess.quic_stream {
                     if t_id == primary_tid && sess.pending_to_quic.len() < 64 * 1024 {
-                        sess.pending_to_quic.extend_from_slice(&mirror_buf);
+                        sess.pending_to_quic
+                            .extend_from_slice(&self.scratch_mirror_buf);
                         while sess.q_pos < sess.pending_to_quic.len() {
                             match q
                                 .conn
@@ -2704,29 +2734,31 @@ impl ProxyClientEngine {
 
     fn drain_incoming_datagrams(&mut self, tid: u64, now: Instant) {
         let mut received = Vec::new();
-        let mut fec_delivered = Vec::new();
+        self.scratch_fec_delivered.clear();
         if let Some(ref mut q) = self.tunnels.get_mut(tid).and_then(|t| t.quic.as_mut()) {
             while let Some(d) = q.conn.datagrams().recv() {
                 if d.first() == Some(&FEC_DGRAM_MAGIC) {
-                    q.fec_rx.on_fec_datagram(&d, now, &mut fec_delivered);
+                    q.fec_rx
+                        .on_fec_datagram(&d, now, &mut self.scratch_fec_delivered);
                 } else {
                     received.push(d);
                 }
             }
         }
-        if !fec_delivered.is_empty() {
-            self.deliver_udp_to_local_client(fec_delivered);
+        if !self.scratch_fec_delivered.is_empty() {
+            self.deliver_scratch_udp_to_local_client(tid);
         }
         for raw in received {
             if let Some(frame) = decode_udp_datagram(&raw) {
                 if let Some((sid, src_addr, payload)) = self.udp_reassembler.push(frame, now) {
                     if let Some(sess) = self.udp_sessions.get(&sid) {
                         if let Some(peer) = sess.client_peer {
-                            let mut pkt = Vec::with_capacity(32 + payload.len());
-                            pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
-                            src_addr.encode(&mut pkt);
-                            pkt.extend_from_slice(&payload);
-                            if sess.sock.send_to(&pkt, peer).is_ok() {
+                            self.scratch_udp_tx_pkt.clear();
+                            self.scratch_udp_tx_pkt
+                                .extend_from_slice(&[0x00, 0x00, 0x00]);
+                            src_addr.encode(&mut self.scratch_udp_tx_pkt);
+                            self.scratch_udp_tx_pkt.extend_from_slice(&payload);
+                            if sess.sock.send_to(&self.scratch_udp_tx_pkt, peer).is_ok() {
                                 self.total_udp_rx += 1;
                             }
                         }
@@ -2826,20 +2858,15 @@ impl ProxyClientEngine {
             }
         }
 
-        // 1) 喂入来自外层 WebRTC-Cloak 的下行 QUIC 报文
+        // 1) 喂入来自外层 WebRTC-Cloak 的下行 QUIC 报文（零二次拷贝直递 BytesMut）
         let peer_addr = proxy_quic_peer_addr();
         let mut handshake_timed_out = false;
         if let Some(t) = self.tunnels.get_mut(tid) {
             while let Some(raw) = t.rx_queue.pop_front() {
-                let mut resp_buf = Vec::new();
-                let ev = t.endpoint.handle(
-                    now,
-                    peer_addr,
-                    None,
-                    None,
-                    BytesMut::from(&raw[..]),
-                    &mut resp_buf,
-                );
+                self.scratch_resp_buf.clear();
+                let ev =
+                    t.endpoint
+                        .handle(now, peer_addr, None, None, raw, &mut self.scratch_resp_buf);
                 match ev {
                     Some(DatagramEvent::ConnectionEvent(ch, cev)) => {
                         if let Some(ref mut q) = t.quic {
@@ -2880,15 +2907,16 @@ impl ProxyClientEngine {
             self.reset_quic_conn(tid, "handshake/ctrl_hello timeout");
         }
 
-        // 3) 消费 QUIC 应用事件
-        let mut quic_events = Vec::new();
+        // 3) 消费 QUIC 应用事件（复用 scratch_quic_events 零堆分配）
+        let mut quic_events = std::mem::take(&mut self.scratch_quic_events);
+        quic_events.clear();
         if let Some(ref mut q) = self.tunnels.get_mut(tid).and_then(|t| t.quic.as_mut()) {
             while let Some(ev) = q.conn.poll() {
                 quic_events.push(ev);
             }
         }
         let mut lost_reason: Option<String> = None;
-        for ev in quic_events {
+        for ev in quic_events.drain(..) {
             match ev {
                 QuicEvent::Connected => {
                     if let Some(t) = self.tunnels.get_mut(tid) {
@@ -3001,6 +3029,7 @@ impl ProxyClientEngine {
                 _ => {}
             }
         }
+        self.scratch_quic_events = quic_events;
         if let Some(reason) = lost_reason {
             self.reset_quic_conn(tid, &reason);
         }
@@ -3038,6 +3067,21 @@ impl ProxyClientEngine {
         }
         if is_primary {
             let _ = self.pump_ready_deferred_udp_reads();
+        }
+
+        // 3.8) 根据真实 QUIC 路径丢包统计更新自适应 FEC (K, M)，并刷出已到期微聚合尾校验包
+        if let Some(ref mut q) = self.tunnels.get_mut(tid).and_then(|t| t.quic.as_mut()) {
+            if q.udp_fec_cap {
+                let ps = q.conn.stats().path;
+                q.fec_tx
+                    .observe_path_stats(ps.sent_packets, ps.lost_packets);
+                self.scratch_fec_dgrams.clear();
+                q.fec_tx
+                    .flush_expired_tails(now, &mut self.scratch_fec_dgrams);
+                for dg in self.scratch_fec_dgrams.drain(..) {
+                    let _ = q.conn.datagrams().send(dg, false);
+                }
+            }
         }
 
         // 4) 帧级流水线：严格逐帧排空短尾包后再喂下一帧，共享 sendmmsg tx_batch 填充 Pacer 令牌桶
@@ -3119,6 +3163,7 @@ impl ProxyClientEngine {
             return Duration::ZERO;
         }
         let mut wait = Duration::from_secs(1);
+        self.scratch_fec_delivered.clear();
         if let Some(t) = self.tunnels.get_mut(tid) {
             if let Some(ref mut q) = t.quic {
                 if let Some(tm) = q.conn.poll_timeout() {
@@ -3128,25 +3173,12 @@ impl ProxyClientEngine {
                     let hs_dl = q.created_at + QUIC_HANDSHAKE_TIMEOUT;
                     wait = wait.min(hs_dl.saturating_duration_since(now));
                 }
-                let mut fec_exp = Vec::new();
-                q.fec_rx.drain_expired_reorders(now, &mut fec_exp);
-                if !fec_exp.is_empty() {
-                    let mut pkt = Vec::with_capacity(2048);
-                    for d in fec_exp {
-                        if let Some(sess) = self.udp_sessions.get(&d.session_id) {
-                            if let Some(peer) = sess.client_peer {
-                                pkt.clear();
-                                pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
-                                d.addr.encode(&mut pkt);
-                                pkt.extend_from_slice(&d.payload);
-                                if sess.sock.send_to(&pkt, peer).is_ok() {
-                                    self.total_udp_rx += 1;
-                                }
-                            }
-                        }
-                    }
-                }
+                q.fec_rx
+                    .drain_expired_reorders(now, &mut self.scratch_fec_delivered);
                 if let Some(dl) = q.fec_rx.next_reorder_deadline() {
+                    wait = wait.min(dl.saturating_duration_since(now));
+                }
+                if let Some(dl) = q.fec_tx.next_flush_deadline() {
                     wait = wait.min(dl.saturating_duration_since(now));
                 }
                 if !q.burst_drained {
@@ -3156,6 +3188,9 @@ impl ProxyClientEngine {
             } else if allow_connect && outer_ready {
                 wait = wait.min(QUIC_RECONNECT_BACKOFF);
             }
+        }
+        if !self.scratch_fec_delivered.is_empty() {
+            self.deliver_scratch_udp_to_local_client(tid);
         }
         wait
     }
@@ -3492,7 +3527,7 @@ impl ProxyClientEngine {
         false
     }
 
-    pub(crate) fn feed_trunk_rx_owned(&mut self, pkt: Vec<u8>) {
+    pub(crate) fn feed_trunk_rx_bytes(&mut self, pkt: BytesMut) {
         if !pkt.is_empty() {
             self.tunnels.primary.rx_queue.push_back(pkt);
         }

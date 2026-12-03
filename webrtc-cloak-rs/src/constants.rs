@@ -308,19 +308,46 @@ pub fn enable_tcp_keepalive(stream: &mio::net::TcpStream) {
     let _ = sock.set_tcp_keepalive(&ka);
 }
 
+static SOCK_BUF_ENV_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static SOCK_BUF_RUNTIME_CAP: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn effective_sock_buf_cap() -> usize {
+    let rt = SOCK_BUF_RUNTIME_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    if rt > 0 {
+        return rt;
+    }
+    *SOCK_BUF_ENV_CAP.get_or_init(|| {
+        std::env::var("WEBRTC_CLOAK_SOCK_BUF_CAP")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
 /// 跨平台安全设置套接字收发内核缓冲：
 /// Linux 内核会自动钳位至 `rmem_max`/`wmem_max` 并返回 `Ok(())`；
 /// macOS / BSD 在请求值超过 `sb_max`（如 `8 MiB`/`16 MiB` 超过 XNU 有效上限 `~7.1 MiB`）时
 /// 会直接返回 `ENOBUFS` 并保留极小默认值（UDP `SO_SNDBUF` 仅 `9 KiB`！），因此必须阶梯回退。
+/// 若设置了 `WEBRTC_CLOAK_SOCK_BUF_CAP` 环境变量，则额外按上限钳位（用于受限内核缓冲压测）。
 pub fn set_sock_buffers_clamped(sock: &socket2::SockRef<'_>, buf_bytes: usize) {
-    const FALLBACKS: [usize; 6] = [
+    const FALLBACKS: [usize; 8] = [
         7 * 1024 * 1024,
         4 * 1024 * 1024,
         2 * 1024 * 1024,
         1024 * 1024,
         512 * 1024,
         256 * 1024,
+        128 * 1024,
+        64 * 1024,
     ];
+    let cap = effective_sock_buf_cap();
+    let buf_bytes = if cap > 0 {
+        buf_bytes.min(cap)
+    } else {
+        buf_bytes
+    };
     if sock.set_recv_buffer_size(buf_bytes).is_err() {
         for &sz in &FALLBACKS {
             if sz < buf_bytes && sock.set_recv_buffer_size(sz).is_ok() {

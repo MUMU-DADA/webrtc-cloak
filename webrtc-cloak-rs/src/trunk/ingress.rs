@@ -24,6 +24,7 @@ use crate::protocol::{
 };
 use crate::proxy::{A2LiteConfig, FineTimer, ProxyClientEngine, TcpForwardRule, PROXY_TIMER_TOKEN};
 use crate::udp_batch::UdpSendBatch;
+use bytes::BytesMut;
 use mio::{Events, Poll, Token, Waker};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::ErrorKind;
@@ -50,10 +51,14 @@ pub struct TrunkCircuitSpec {
     pub a2lite: Option<A2LiteConfig>,
 }
 
+/// 单条入口电路保留的上行报文回收缓冲池上限（~384 KiB），消除稳态逐包堆分配/释放。
+const MAX_INGRESS_PKT_POOL: usize = 256;
+const INGRESS_PKT_BUF_CAP: usize = 1536;
+
 /// 发往单条电路工作线程的下行/控制消息。
 enum CircuitInboundMsg {
     OuterState { alive: bool, epoch: u64 },
-    PacketBatch(Vec<Vec<u8>>),
+    PacketBatch(Vec<BytesMut>),
     RateUpdate { up_bps: u64, down_bps: u64 },
     CircuitDown(u8),
     Shutdown,
@@ -87,12 +92,21 @@ struct RunningCircuit {
     instance_id: u64,
     ready_sig: Arc<AtomicBool>,
     tx: mpsc::Sender<CircuitInboundMsg>,
+    recycle_tx: mpsc::Sender<Vec<Vec<u8>>>,
     waker: Arc<Waker>,
+    in_wake_pending: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl RunningCircuit {
+    #[inline]
+    fn wake_if_needed(&self) {
+        if !self.in_wake_pending.swap(true, Ordering::AcqRel) {
+            let _ = self.waker.wake();
+        }
+    }
+
     fn shutdown(mut self) {
         self.stop.store(true, Ordering::Release);
         let _ = self.tx.send(CircuitInboundMsg::Shutdown);
@@ -259,7 +273,8 @@ impl TrunkIngressHandle {
 }
 
 struct IngressSinkCollector {
-    dl_packets: Vec<(u32, Vec<u8>)>,
+    dl_packets: Vec<(u32, BytesMut)>,
+    rx_slab: BytesMut,
     circuit_downs: Vec<(u32, u8)>,
 }
 
@@ -267,6 +282,7 @@ impl IngressSinkCollector {
     fn new() -> Self {
         Self {
             dl_packets: Vec::with_capacity(64),
+            rx_slab: BytesMut::with_capacity(64 * 1024),
             circuit_downs: Vec::with_capacity(4),
         }
     }
@@ -274,7 +290,8 @@ impl IngressSinkCollector {
 
 impl TrunkFrameSink for IngressSinkCollector {
     fn on_trunk_data(&mut self, _tok: Token, label: u32, payload: &[u8], _now: Instant) -> bool {
-        self.dl_packets.push((label, payload.to_vec()));
+        let bm = crate::proxy::carve_bytes_mut(&mut self.rx_slab, payload);
+        self.dl_packets.push((label, bm));
         true
     }
 
@@ -293,11 +310,15 @@ fn spawn_circuit_thread(
     wan_mtu: usize,
     uplink_tx: mpsc::Sender<Vec<CircuitUplinkMsg>>,
     hub_waker: Arc<Waker>,
+    hub_wake_pending: Arc<AtomicBool>,
     ready_sig: Arc<AtomicBool>,
     initial_outer_alive: bool,
     initial_outer_epoch: u64,
 ) -> std::io::Result<RunningCircuit> {
     let (in_tx, in_rx) = mpsc::channel::<CircuitInboundMsg>();
+    let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<Vec<u8>>>();
+    let in_wake_pending = Arc::new(AtomicBool::new(false));
+    let in_wake_pending_c = Arc::clone(&in_wake_pending);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = Arc::clone(&stop);
     let ready_c = Arc::clone(&ready_sig);
@@ -352,8 +373,10 @@ fn spawn_circuit_thread(
             let mut outer_epoch = initial_outer_epoch;
             let mut last_gc = Instant::now();
             let mut events = Events::with_capacity(MIO_EVENTS_CAP);
+            let mut free_bufs: Vec<Vec<u8>> = Vec::with_capacity(MAX_INGRESS_PKT_POOL);
 
             while !stop_c.load(Ordering::Acquire) {
+                in_wake_pending_c.store(false, Ordering::Release);
                 let mut should_exit = false;
                 while let Ok(msg) = in_rx.try_recv() {
                     match msg {
@@ -363,7 +386,7 @@ fn spawn_circuit_thread(
                         }
                         CircuitInboundMsg::PacketBatch(pkts) => {
                             for pkt in pkts {
-                                engine.feed_trunk_rx_owned(pkt);
+                                engine.feed_trunk_rx_bytes(pkt);
                             }
                         }
                         CircuitInboundMsg::RateUpdate { up_bps, down_bps } => {
@@ -386,17 +409,34 @@ fn spawn_circuit_thread(
                     break;
                 }
 
+                // 无锁回收 Hub 消费端归还的上行缓冲（不触发额外 eventfd 唤醒）
+                while let Ok(mut returned) = recycle_rx.try_recv() {
+                    for mut b in returned.drain(..) {
+                        if free_bufs.len() < MAX_INGRESS_PKT_POOL {
+                            b.clear();
+                            free_bufs.push(b);
+                        }
+                    }
+                }
+
                 let now = Instant::now();
-                let mut ul_batch: Vec<CircuitUplinkMsg> = Vec::with_capacity(32);
+                let mut ul_batch: Vec<CircuitUplinkMsg> = Vec::new();
                 let wait =
                     engine.drive_trunk_with_epoch(outer_alive, outer_epoch, now, &mut |pkt, _t| {
-                        ul_batch.push(CircuitUplinkMsg {
-                            label,
-                            pkt: pkt.to_vec(),
+                        if ul_batch.is_empty() {
+                            ul_batch.reserve(32);
+                        }
+                        let mut buf = free_bufs.pop().unwrap_or_else(|| {
+                            Vec::with_capacity(INGRESS_PKT_BUF_CAP.max(pkt.len()))
                         });
+                        buf.clear();
+                        buf.extend_from_slice(pkt);
+                        ul_batch.push(CircuitUplinkMsg { label, pkt: buf });
                     });
-                if !ul_batch.is_empty() {
-                    let _ = uplink_tx.send(ul_batch);
+                if !ul_batch.is_empty()
+                    && uplink_tx.send(ul_batch).is_ok()
+                    && !hub_wake_pending.swap(true, Ordering::AcqRel)
+                {
                     let _ = hub_waker.wake();
                 }
 
@@ -442,7 +482,9 @@ fn spawn_circuit_thread(
         instance_id,
         ready_sig,
         tx: in_tx,
+        recycle_tx,
         waker,
+        in_wake_pending,
         stop,
         handle: Some(handle),
     })
@@ -487,6 +529,7 @@ pub fn run_trunk_ingress(
     );
 
     let (uplink_tx, uplink_rx) = mpsc::channel::<Vec<CircuitUplinkMsg>>();
+    let hub_wake_pending = Arc::new(AtomicBool::new(false));
     let mut circuits_by_id: BTreeMap<u64, RunningCircuit> = BTreeMap::new();
     let mut active_by_label: BTreeMap<u32, (u64, TrunkCircuitSpec)> = BTreeMap::new();
     let mut standby_by_label: BTreeMap<u32, Vec<(u64, TrunkCircuitSpec)>> = BTreeMap::new();
@@ -517,6 +560,7 @@ pub fn run_trunk_ingress(
             wan_mtu,
             uplink_tx.clone(),
             Arc::clone(&hub_waker),
+            Arc::clone(&hub_wake_pending),
             ready,
             false,
             outer.non_mbb_epoch(),
@@ -557,6 +601,7 @@ pub fn run_trunk_ingress(
                         wan_mtu,
                         uplink_tx.clone(),
                         Arc::clone(&hub_waker),
+                        Arc::clone(&hub_wake_pending),
                         ready,
                         last_outer_alive,
                         last_outer_epoch,
@@ -712,7 +757,7 @@ pub fn run_trunk_ingress(
                     alive: cur_alive,
                     epoch: cur_epoch,
                 });
-                let _ = rc.waker.wake();
+                rc.wake_if_needed();
             }
             if cur_alive {
                 topology_changed = true;
@@ -720,9 +765,10 @@ pub fn run_trunk_ingress(
         }
 
         // 3) 收集所有电路线程发来的内层 QUIC 上行包，按外层真实线包预算累计活跃度并送入 VIP/DRR 调度器
+        hub_wake_pending.store(false, Ordering::Release);
         while let Ok(batch) = uplink_rx.try_recv() {
-            for msg in batch {
-                if cur_alive {
+            if cur_alive {
+                for msg in batch {
                     let wire_est = if msg.pkt.len() < 160 {
                         msg.pkt.len() + 190
                     } else {
@@ -730,6 +776,14 @@ pub fn run_trunk_ingress(
                     };
                     bw_coord.record_traffic(msg.label, wire_est, now);
                     ul_sched.enqueue(msg.label, msg.pkt);
+                }
+            } else if !batch.is_empty() {
+                let batch_label = batch[0].label;
+                let recycled: Vec<Vec<u8>> = batch.into_iter().map(|m| m.pkt).collect();
+                if let Some((act_id, _)) = active_by_label.get(&batch_label) {
+                    if let Some(rc) = circuits_by_id.get(act_id) {
+                        let _ = rc.recycle_tx.send(recycled);
+                    }
                 }
             }
         }
@@ -747,15 +801,16 @@ pub fn run_trunk_ingress(
                             up_bps: upd.up_bps,
                             down_bps: upd.down_bps,
                         });
-                        let _ = rc.waker.wake();
+                        rc.wake_if_needed();
                         handle.rate_updates_pushed.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
         }
 
-        // 5) 经 VIP(<300B) + DRR 出队并沿唯一跨境 SRTP 干线批量发送 `0xFFFB + label` 帧（sendmmsg(64)）
+        // 5) 经 VIP(<300B) + DRR 出队并沿唯一跨境 SRTP 干线批量发送 `0xFFFB + label` 帧（sendmmsg(64)）并归池上行缓冲
         if cur_can_tx && !ul_sched.is_empty() {
+            let mut recycle_by_label: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
             while let Some((label, pkt)) = ul_sched.dequeue() {
                 if ul_batch.is_full() {
                     let _ = outer.flush_reverse_uplink_batch(tunnel_key, &mut ul_batch, now);
@@ -767,9 +822,20 @@ pub fn run_trunk_ingress(
                         ul_batch.commit_slot(wn, pkt.len() as u64, None);
                     }
                 }
+                recycle_by_label
+                    .entry(label)
+                    .or_insert_with(|| Vec::with_capacity(32))
+                    .push(pkt);
             }
             if !ul_batch.is_empty() {
                 let _ = outer.flush_reverse_uplink_batch(tunnel_key, &mut ul_batch, now);
+            }
+            for (lbl, pkts) in recycle_by_label {
+                if let Some((act_id, _)) = active_by_label.get(&lbl) {
+                    if let Some(rc) = circuits_by_id.get(act_id) {
+                        let _ = rc.recycle_tx.send(pkts);
+                    }
+                }
             }
         }
 
@@ -815,7 +881,7 @@ pub fn run_trunk_ingress(
 
         // 6) 分发来自中继的下行 `0xFFFB + label` 包至对应意图电路（过渡期同步投递待命旧实例，0-RST 排空）
         if !collector.dl_packets.is_empty() {
-            let mut per_label: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
+            let mut per_label: BTreeMap<u32, Vec<BytesMut>> = BTreeMap::new();
             for (label, pkt) in collector.dl_packets.drain(..) {
                 bw_coord.record_traffic(label, pkt.len(), now);
                 if active_by_label.contains_key(&label) || standby_by_label.contains_key(&label) {
@@ -829,15 +895,17 @@ pub fn run_trunk_ingress(
                 if let Some(st_list) = standby_by_label.get(&label) {
                     for (st_id, _) in st_list {
                         if let Some(st_rc) = circuits_by_id.get(st_id) {
-                            let _ = st_rc.tx.send(CircuitInboundMsg::PacketBatch(batch.clone()));
-                            let _ = st_rc.waker.wake();
+                            let st_batch: Vec<BytesMut> =
+                                batch.iter().map(|b| BytesMut::from(&b[..])).collect();
+                            let _ = st_rc.tx.send(CircuitInboundMsg::PacketBatch(st_batch));
+                            st_rc.wake_if_needed();
                         }
                     }
                 }
                 if let Some((act_id, _)) = active_by_label.get(&label) {
                     if let Some(rc) = circuits_by_id.get(act_id) {
                         let _ = rc.tx.send(CircuitInboundMsg::PacketBatch(batch));
-                        let _ = rc.waker.wake();
+                        rc.wake_if_needed();
                     }
                 }
             }
@@ -853,14 +921,14 @@ pub fn run_trunk_ingress(
             if let Some((act_id, _)) = active_by_label.get(&label) {
                 if let Some(rc) = circuits_by_id.get(act_id) {
                     let _ = rc.tx.send(CircuitInboundMsg::CircuitDown(reason));
-                    let _ = rc.waker.wake();
+                    rc.wake_if_needed();
                 }
             }
             if let Some(st_list) = standby_by_label.get(&label) {
                 for (st_id, _) in st_list {
                     if let Some(st_rc) = circuits_by_id.get(st_id) {
                         let _ = st_rc.tx.send(CircuitInboundMsg::CircuitDown(reason));
-                        let _ = st_rc.waker.wake();
+                        st_rc.wake_if_needed();
                     }
                 }
             }

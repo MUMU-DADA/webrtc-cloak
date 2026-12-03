@@ -808,6 +808,9 @@ pub fn run_trunk_relay(
             }
         };
 
+    #[cfg(feature = "embedded-proxy")]
+    let mut local_rx_slab = bytes::BytesMut::with_capacity(64 * 1024);
+
     loop {
         if is_shutdown_requested(stop.as_ref(), quiet) {
             break;
@@ -1196,7 +1199,8 @@ pub fn run_trunk_relay(
 
         // 7) 处理入站数据帧：区分来自反向出口的回程包 vs 来自入口干线的上行换标包（稳态零堆分配）
         #[cfg(feature = "embedded-proxy")]
-        let mut local_ul_batches: BTreeMap<u32, Vec<(SocketAddr, Vec<u8>)>> = BTreeMap::new();
+        let mut local_ul_batches: BTreeMap<u32, Vec<(SocketAddr, bytes::BytesMut)>> =
+            BTreeMap::new();
         let mut inbound_batch = std::mem::take(&mut collector.inbound_data);
         for (tok, label, payload) in inbound_batch.drain(..) {
             if let Some(rev_peer_id) = reverse_peer_by_tok.get(&tok) {
@@ -1247,11 +1251,12 @@ pub fn run_trunk_relay(
                             #[cfg(feature = "embedded-proxy")]
                             if local_circuits.contains_key(&label) {
                                 let flow_addr = flow_addr_for_label(label);
+                                let bm =
+                                    crate::proxy::carve_bytes_mut(&mut local_rx_slab, &payload);
                                 local_ul_batches
                                     .entry(label)
                                     .or_insert_with(|| Vec::with_capacity(16))
-                                    .push((flow_addr, payload));
-                                continue;
+                                    .push((flow_addr, bm));
                             }
                             push_trunk_pkt_buf(&mut collector.free_bufs, payload);
                         }

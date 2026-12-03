@@ -29,6 +29,7 @@ use crate::protocol::{
 use crate::proxy::{A2LiteConfig, AclConfig, FineTimer, ProxyServerEngine, PROXY_TIMER_TOKEN};
 use crate::server::{SeenTxidCache, ServerConfig, ServerHook, ServerWorker, SharedV4Registry};
 use crate::udp_batch::UdpSendBatch;
+use bytes::BytesMut;
 use mio::{Events, Poll, Token, Waker};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -205,7 +206,7 @@ const MAX_EXIT_PKT_POOL: usize = 256;
 const EXIT_PKT_BUF_CAP: usize = 1536;
 
 pub(super) enum ExitCircuitInbound {
-    PacketBatch(Vec<(SocketAddr, Vec<u8>)>),
+    PacketBatch(Vec<(SocketAddr, BytesMut)>),
     ResetConnections,
     Shutdown,
 }
@@ -391,7 +392,7 @@ pub(super) fn spawn_exit_circuit_thread(
                     match msg {
                         ExitCircuitInbound::PacketBatch(pkts) => {
                             for (flow_addr, pkt) in pkts {
-                                engine.feed_trunk_rx_owned(flow_addr, pkt);
+                                engine.feed_trunk_rx_bytes(flow_addr, pkt);
                             }
                         }
                         ExitCircuitInbound::ResetConnections => {
@@ -418,8 +419,11 @@ pub(super) fn spawn_exit_circuit_thread(
                 }
 
                 let now = Instant::now();
-                let mut out_batch: Vec<ExitCircuitOutbound> = Vec::with_capacity(64);
+                let mut out_batch: Vec<ExitCircuitOutbound> = Vec::new();
                 let wait = engine.drive_trunk(now, &mut |_flow_addr, pkt, _t| {
+                    if out_batch.is_empty() {
+                        out_batch.reserve(32);
+                    }
                     let mut buf = free_bufs
                         .pop()
                         .unwrap_or_else(|| Vec::with_capacity(EXIT_PKT_BUF_CAP.max(pkt.len())));
@@ -492,7 +496,8 @@ pub(super) fn spawn_exit_circuit_thread(
 }
 
 struct ExitRxCollector {
-    packets: Vec<(Token, u32, Vec<u8>)>,
+    packets: Vec<(Token, u32, BytesMut)>,
+    rx_slab: BytesMut,
     ctrl_frames: Vec<(Token, Vec<u8>)>,
     handovers: Vec<(Token, Token)>,
 }
@@ -501,6 +506,7 @@ impl ExitRxCollector {
     fn new() -> Self {
         Self {
             packets: Vec::with_capacity(64),
+            rx_slab: BytesMut::with_capacity(64 * 1024),
             ctrl_frames: Vec::with_capacity(8),
             handovers: Vec::with_capacity(4),
         }
@@ -509,7 +515,8 @@ impl ExitRxCollector {
 
 impl TrunkFrameSink for ExitRxCollector {
     fn on_trunk_data(&mut self, tok: Token, label: u32, payload: &[u8], _now: Instant) -> bool {
-        self.packets.push((tok, label, payload.to_vec()));
+        let bm = crate::proxy::carve_bytes_mut(&mut self.rx_slab, payload);
+        self.packets.push((tok, label, bm));
         true
     }
 
@@ -757,7 +764,7 @@ pub fn run_trunk_exit_forward(
         }
 
         if !collector.packets.is_empty() {
-            let mut per_label: BTreeMap<u32, Vec<(SocketAddr, Vec<u8>)>> = BTreeMap::new();
+            let mut per_label: BTreeMap<u32, Vec<(SocketAddr, BytesMut)>> = BTreeMap::new();
             for (tok, label, pkt) in collector.packets.drain(..) {
                 tok_by_label.insert(label, tok);
                 let flow_addr = flow_addr_for_label(label);
@@ -1177,7 +1184,7 @@ pub fn run_trunk_exit_reverse_rehoming(
 
         // 6) 分发来自宿主的入站电路数据至对应 A2-Lite ProxyServerEngine（按 label 批量合并唤醒）
         if !collector.packets.is_empty() {
-            let mut per_label: BTreeMap<u32, Vec<(SocketAddr, Vec<u8>)>> = BTreeMap::new();
+            let mut per_label: BTreeMap<u32, Vec<(SocketAddr, BytesMut)>> = BTreeMap::new();
             for (_tok, label, pkt) in collector.packets.drain(..) {
                 if registered {
                     last_healthy_hb_at = Some(now);

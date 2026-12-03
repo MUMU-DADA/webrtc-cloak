@@ -190,6 +190,18 @@ pub(super) fn log(role_tag: &str, msg: &str) {
     }
 }
 
+/// 从可复用的 `64 KiB` `BytesMut` Slab 零拷贝切分出一个独立的 `BytesMut` 报文块，
+/// 消除外层干线/回调到 `quinn_proto::Endpoint::handle` 之间的二次堆分配与二次拷贝。
+#[inline]
+pub(crate) fn carve_bytes_mut(slab: &mut bytes::BytesMut, payload: &[u8]) -> bytes::BytesMut {
+    const SLAB_CHUNK_BYTES: usize = 64 * 1024;
+    if slab.capacity() < payload.len() {
+        slab.reserve(SLAB_CHUNK_BYTES.max(payload.len()));
+    }
+    slab.extend_from_slice(payload);
+    slab.split()
+}
+
 pub(super) fn make_udp_socket(
     bind_addr: SocketAddr,
     buf_bytes: usize,
