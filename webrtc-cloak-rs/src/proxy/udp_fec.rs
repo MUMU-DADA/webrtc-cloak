@@ -48,8 +48,11 @@ const FULL_BLOCK_K: usize = 5;
 const FULL_BLOCK_M: usize = 8;
 const STRIPE_COUNT: usize = 2;
 
-/// 高速流式大包（`> 160 pps`）尾块微聚合窗口（`0.75ms`）：数据分片仍 0ms 直发，仅避免 `k=1` 过早封口发 10 个校验包。
+/// 高速流式大包（低丢包 `> 160 pps`）尾块微聚合窗口（`0.75ms`）：数据分片仍 0ms 直发，仅避免 `k=1` 过早封口发冗余校验包。
 const BULK_TAIL_HOLD: Duration = Duration::from_micros(750);
+/// 高丢包满档（`active_m >= FULL_BLOCK_M`）下的高速流尾块微聚合上限（`0.25ms`）：
+/// 既消除 `> 480 pps` 满载大流 `k=1` 校验放大，又将奇偶恢复尾延迟抖动压低至 `0.25ms` 内。
+const HIGH_LOSS_BULK_TAIL_HOLD: Duration = Duration::from_micros(250);
 
 /// 发送端 `BytesMut` Slab 分块大小（每次分配 64 KiB，摊薄 55+ 个数据报至 1 次分配）。
 const FEC_TX_SLAB_BYTES: usize = 64 * 1024;
@@ -76,6 +79,10 @@ const STREAM_MIRROR_PKTS_PER_100MS: u32 = 32;
 
 /// 交互式/低速率即时刷出阈值（16 包 / 100ms = 160 pps，覆盖 DNS、游戏小包、探测与 QUIC 握手）。
 const INTERACTIVE_IMMEDIATE_PKTS_PER_100MS: u32 = 16;
+
+/// 高丢包满档（`active_m >= FULL_BLOCK_M`）下保持 `0.0ms` 即发校验的速率上限（`48 包 / 100ms` ≈ `~5.2 Mbps`），
+/// 确保端到端 `Cubic` `HyStart++` 慢启动初期（`cwnd = 10 -> 20 -> 40`）零恢复延迟尖峰且不放大后续突发流。
+const HIGH_LOSS_IMMEDIATE_PKTS_PER_100MS: u32 = 48;
 
 /// 编译期生成的 $GF(2^8)$（本原多项式 `0x11d`: $x^8 + x^4 + x^3 + x^2 + 1$）逆元表、标量乘法表与
 /// 4-bit Split-Nibble SIMD 查表（`lo`/`hi` 各 16B，精准匹配 NEON `vqtbl1q_u8` 与 SSSE3 `_mm_shuffle_epi8`）。
@@ -477,6 +484,7 @@ struct SessionTxState {
     next_pkt_seq: u32,
     window_start: Instant,
     window_pkts: u32,
+    prev_window_pkts: u32,
     last_active: Instant,
 }
 
@@ -605,20 +613,33 @@ impl UdpFecSender {
             next_pkt_seq: 0,
             window_start: now,
             window_pkts: 0,
+            prev_window_pkts: 0,
             last_active: now,
         });
         st.last_active = now;
-        if now.saturating_duration_since(st.window_start) >= Duration::from_millis(100) {
+        let elapsed = now.saturating_duration_since(st.window_start);
+        if elapsed >= Duration::from_millis(100) {
+            st.prev_window_pkts = if elapsed < Duration::from_millis(250) {
+                st.window_pkts
+            } else {
+                0
+            };
             st.window_start = now;
             st.window_pkts = 0;
         }
         st.window_pkts = st.window_pkts.saturating_add(1);
         let seq = st.next_pkt_seq;
         st.next_pkt_seq = st.next_pkt_seq.wrapping_add(1);
+        let effective_pkts = st.window_pkts.max(st.prev_window_pkts);
+        let immediate_thresh = if self.active_m >= FULL_BLOCK_M {
+            HIGH_LOSS_IMMEDIATE_PKTS_PER_100MS
+        } else {
+            INTERACTIVE_IMMEDIATE_PKTS_PER_100MS
+        };
         (
             seq,
             st.window_pkts <= STREAM_MIRROR_PKTS_PER_100MS,
-            st.window_pkts <= INTERACTIVE_IMMEDIATE_PKTS_PER_100MS,
+            effective_pkts <= immediate_thresh,
         )
     }
 
@@ -740,16 +761,20 @@ impl UdpFecSender {
             .filter_map(|s| s.first_shard_at)
             .min();
         let Some(first_at) = earliest else {
+            self.braid_ready_parities(true, out_dgrams);
             self.tail_hold_deadline = None;
             self.last_batch_had_interactive = false;
             return;
         };
-        if self.last_batch_had_interactive
-            || now.saturating_duration_since(first_at) >= BULK_TAIL_HOLD
-        {
+        let hold_dur = if self.active_m >= FULL_BLOCK_M {
+            HIGH_LOSS_BULK_TAIL_HOLD
+        } else {
+            BULK_TAIL_HOLD
+        };
+        if self.last_batch_had_interactive || now.saturating_duration_since(first_at) >= hold_dur {
             self.flush_pending(out_dgrams);
         } else {
-            self.tail_hold_deadline = Some(first_at + BULK_TAIL_HOLD);
+            self.tail_hold_deadline = Some(first_at + hold_dur);
         }
     }
 
@@ -1657,6 +1682,44 @@ mod tests {
         // 一旦出现 3 包突发丢包立即回跳满档 (5, 8)
         tx.observe_path_stats(200, 3);
         assert_eq!((tx.active_k, tx.active_m), (5, 8));
+
+        // 高丢包满档 (5, 8) 下，前 48 包（Cubic HyStart++ 慢启动初期）在 WouldBlock 时仍保持 0.0ms 即刷
+        let now = Instant::now();
+        let dst = TargetAddr::V4(Ipv4Addr::new(1, 1, 1, 1), 443);
+        let mut out = Vec::new();
+        for _ in 0..48 {
+            out.clear();
+            tx.push_udp_packet(42, &dst, &[0xABu8; 256], 1058, now, &mut out);
+            tx.finish_batch_on_would_block(now, &mut out);
+            assert!(
+                tx.next_flush_deadline().is_none(),
+                "high-loss slow-start ramp-up must flush parities immediately without tail hold"
+            );
+            assert!(
+                out.len() > 1,
+                "high-loss slow-start packet must immediately emit parity shards"
+            );
+        }
+
+        // 单条带满块且另一条带为空时，finish_batch_on_would_block 不得滞留 staged_parities
+        let mut tx_single = UdpFecSender::new();
+        tx_single.active_k = 1;
+        tx_single.active_m = 2;
+        out.clear();
+        tx_single.push_udp_packet(9, &dst, &[0x55u8; 64], 1058, now, &mut out);
+        assert_eq!(
+            out.len(),
+            1,
+            "single full stripe stages parities awaiting peer stripe before WouldBlock"
+        );
+        tx_single.finish_batch_on_would_block(now, &mut out);
+        assert_eq!(
+            out.len(),
+            3,
+            "finish_batch_on_would_block must drain completed single-stripe staged_parities"
+        );
+        assert!(tx_single.stripes[0].staged_parities.is_empty());
+        assert!(tx_single.stripes[1].staged_parities.is_empty());
     }
 
     #[test]
