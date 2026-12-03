@@ -9,23 +9,27 @@
 use super::brutal::{BrutalConfig, BrutalRateHandle, MIN_BRUTAL_BYTES_PER_SEC};
 use super::proto::{
     canonicalize_ip, canonicalize_socket_addr, decode_udp_datagram, encode_udp_datagrams,
-    AclConfig, CtrlHello, TargetAddr, UdpFragReassembler, CTRL_HELLO_LEN, CTRL_HELLO_MAGIC,
-    CTRL_RATE_UPDATE_MAGIC, STREAM_CMD_TCP, STREAM_STATUS_ACL_DENIED, STREAM_STATUS_CONNECT_FAILED,
-    STREAM_STATUS_OK,
+    encode_udp_stream_frame, try_decode_udp_stream_frame, AclConfig, CtrlHello, TargetAddr,
+    UdpFragReassembler, CTRL_CAP_UDP_STREAM, CTRL_HELLO_LEN, CTRL_HELLO_MAGIC,
+    CTRL_RATE_UPDATE_MAGIC, STREAM_CMD_TCP, STREAM_CMD_UDP, STREAM_STATUS_ACL_DENIED,
+    STREAM_STATUS_CONNECT_FAILED, STREAM_STATUS_OK,
 };
 use super::quic_crypto::{
     build_a2lite_quic_server_config, build_endpoint_config_with_seed, build_quic_server_config,
     build_transport_config_with_windows, compute_inner_quic_mtu, compute_proxy_quic_windows,
     A2LiteConfig, ProxyQuicWindows, DEFAULT_QUIC_IDLE_TIMEOUT_SECS,
 };
+use super::udp_fec::{
+    DeliveredUdpPkt, UdpFecReceiver, UdpFecSender, CTRL_CAP_UDP_FEC, FEC_DGRAM_MAGIC,
+};
 use super::{log, make_udp_socket, proxy_tunnel_key, FineTimer, PROXY_QUIET, PROXY_TIMER_TOKEN};
 use crate::client::{ClientConfig, ClientWorker};
 #[cfg(unix)]
 use crate::constants::SHUTDOWN_PIPE_TOKEN;
 use crate::constants::{
-    enable_tcp_keepalive, is_transient_socket_err, outer_udp_hdr_len, worker_udp_write_buf_len,
-    SharedPoll, LISTEN_TOKEN, MIO_EVENTS_CAP, SOCK_BUF_4MIB, TELEMETRY_DEFAULT_INTERVAL_SECS,
-    WAKE_TOKEN, WORKER_QUIET_STOP_POLL_MS,
+    enable_tcp_keepalive, is_transient_socket_err, outer_udp_hdr_len, tune_high_bdp_tcp_stream,
+    worker_udp_write_buf_len, SharedPoll, LISTEN_TOKEN, MIO_EVENTS_CAP, SOCK_BUF_4MIB,
+    TELEMETRY_DEFAULT_INTERVAL_SECS, WAKE_TOKEN, WORKER_QUIET_STOP_POLL_MS,
 };
 use crate::protocol::{
     build_dimpl_config_pool_for, detect_cpu_accel, is_shutdown_requested, rand_u32,
@@ -316,10 +320,22 @@ struct ServerQuicConn {
     burst_bytes_rem: usize,
     /// Safety deadline base so a CWND-stalled burst never blocks TCP reads past 120ms.
     burst_started_at: Instant,
-    /// 正在解析首部（尚未区分 Control 还是 TCP 流、或正等待异步 DNS）的流缓冲。
+    /// 正在解析首部（尚未区分 Control 还是 TCP/UDP 流、或正等待异步 DNS）的流缓冲。
     header_streams: HashMap<StreamId, HeaderStreamBuf>,
+    udp_streams: HashMap<u32, ServerUdpStream>,
+    udp_sess_by_stream: HashMap<StreamId, u32>,
+    udp_fec_cap: bool,
+    fec_tx: UdpFecSender,
+    fec_rx: UdpFecReceiver,
     udp_reassembler: UdpFragReassembler,
     next_frag_id: u16,
+}
+
+struct ServerUdpStream {
+    stream_id: StreamId,
+    rx_buf: Vec<u8>,
+    pending_to_quic: Vec<u8>,
+    q_pos: usize,
 }
 
 struct HeaderStreamBuf {
@@ -388,6 +404,8 @@ pub(crate) struct ProxyServerEngine {
     pending_close_tx: VecDeque<(SocketAddr, Vec<u8>)>,
     deferred_tcp_reads: VecDeque<Token>,
     deferred_quic_reads: VecDeque<(ConnectionHandle, StreamId)>,
+    deferred_udp_reads: VecDeque<Token>,
+    fair_udp_first: bool,
     more_tx_pending: bool,
     tx_scratch: Vec<u8>,
     tx_batch: Option<UdpSendBatch>,
@@ -568,6 +586,8 @@ impl ProxyServerEngine {
             pending_close_tx: VecDeque::with_capacity(8),
             deferred_tcp_reads: VecDeque::with_capacity(32),
             deferred_quic_reads: VecDeque::with_capacity(32),
+            deferred_udp_reads: VecDeque::with_capacity(32),
+            fair_udp_first: false,
             more_tx_pending: false,
             tx_scratch: Vec::with_capacity(2048),
             tx_batch,
@@ -700,10 +720,20 @@ impl ProxyServerEngine {
     }
 
     fn close_udp_outbound(&mut self, tok: Token) {
+        self.deferred_udp_reads.retain(|t| *t != tok);
         if let Some(mut u) = self.udp_outbounds.remove(&tok) {
             let _ = self.poll.registry().deregister(&mut u.sock);
             self.tok_by_udp_sess
                 .remove(&(u.conn_handle, u.session_id, u.is_ipv6));
+            let other_alive =
+                self.tok_by_udp_sess
+                    .contains_key(&(u.conn_handle, u.session_id, !u.is_ipv6));
+            if !other_alive {
+                if let Some(q) = self.conns.get_mut(&u.conn_handle) {
+                    q.fec_tx.remove_session(u.session_id);
+                    q.fec_rx.remove_session(u.session_id);
+                }
+            }
         }
     }
 
@@ -762,6 +792,7 @@ impl ProxyServerEngine {
             }
         };
         enable_tcp_keepalive(&stream);
+        tune_high_bdp_tcp_stream(&stream, self.high_bdp);
         let tok = self.alloc_dyn_token();
         let interest = Interest::READABLE | Interest::WRITABLE;
         if self
@@ -795,10 +826,15 @@ impl ProxyServerEngine {
         enum Parsed {
             WaitMore,
             Drop,
-            CtrlHello(CtrlHello),
+            CtrlHello(CtrlHello, u8),
             CtrlRateUpdate(CtrlHello),
             TcpTarget {
                 target: TargetAddr,
+                early_data: Vec<u8>,
+                quic_eof: bool,
+            },
+            UdpSession {
+                session_id: u32,
                 early_data: Vec<u8>,
                 quic_eof: bool,
             },
@@ -847,10 +883,13 @@ impl ProxyServerEngine {
                     entry.is_ctrl = Some(true);
                     if entry.rx.len() >= CTRL_HELLO_LEN {
                         if entry.rx[0..3] == CTRL_HELLO_MAGIC && !is_uni {
-                            if let Some(h) = CtrlHello::decode(&entry.rx) {
-                                parsed = Parsed::CtrlHello(h);
-                            } else {
-                                parsed = Parsed::Drop;
+                            if entry.rx.len() > CTRL_HELLO_LEN || entry.quic_eof {
+                                if let Some(h) = CtrlHello::decode(&entry.rx) {
+                                    let caps = entry.rx.get(CTRL_HELLO_LEN).copied().unwrap_or(0);
+                                    parsed = Parsed::CtrlHello(h, caps);
+                                } else {
+                                    parsed = Parsed::Drop;
+                                }
                             }
                         } else if entry.rx[0..3] == CTRL_RATE_UPDATE_MAGIC {
                             if let Some(h) = CtrlHello::decode_rate_update(&entry.rx) {
@@ -883,6 +922,25 @@ impl ProxyServerEngine {
                         }
                         Err(()) => parsed = Parsed::Drop,
                     }
+                } else if first == STREAM_CMD_UDP && !is_uni {
+                    entry.is_ctrl = Some(false);
+                    if entry.rx.len() >= 5 {
+                        let session_id = u32::from_be_bytes([
+                            entry.rx[1],
+                            entry.rx[2],
+                            entry.rx[3],
+                            entry.rx[4],
+                        ]);
+                        let early_data = entry.rx[5..].to_vec();
+                        let quic_eof = entry.quic_eof;
+                        parsed = Parsed::UdpSession {
+                            session_id,
+                            early_data,
+                            quic_eof,
+                        };
+                    } else if entry.quic_eof {
+                        parsed = Parsed::Drop;
+                    }
                 } else {
                     parsed = Parsed::Drop;
                 }
@@ -902,7 +960,7 @@ impl ProxyServerEngine {
                     let _ = q.conn.recv_stream(sid).stop(VarInt::from_u32(1));
                 }
             }
-            Parsed::CtrlHello(req) => {
+            Parsed::CtrlHello(req, caps) => {
                 if let Some(q) = self.conns.get_mut(&ch) {
                     q.header_streams.remove(&sid);
                     let granted_up = req.up_bps.min(self.max_up_bps).max(512_000);
@@ -914,8 +972,16 @@ impl ProxyServerEngine {
                         down_bps: granted_down,
                     }
                     .encode();
-                    let wrote =
-                        matches!(q.conn.send_stream(sid).write(&reply), Ok(n) if n == reply.len());
+                    let granted_caps = caps & (CTRL_CAP_UDP_STREAM | CTRL_CAP_UDP_FEC);
+                    q.udp_fec_cap = (granted_caps & CTRL_CAP_UDP_FEC) != 0;
+                    let wrote = if granted_caps != 0 {
+                        let mut ext = [0u8; CTRL_HELLO_LEN + 1];
+                        ext[..CTRL_HELLO_LEN].copy_from_slice(&reply);
+                        ext[CTRL_HELLO_LEN] = granted_caps;
+                        matches!(q.conn.send_stream(sid).write(&ext), Ok(n) if n == ext.len())
+                    } else {
+                        matches!(q.conn.send_stream(sid).write(&reply), Ok(n) if n == reply.len())
+                    };
                     if !wrote || q.conn.send_stream(sid).finish().is_err() {
                         let _ = q.conn.send_stream(sid).reset(VarInt::from_u32(0));
                     }
@@ -1016,6 +1082,34 @@ impl ProxyServerEngine {
                             }
                         }
                     }
+                }
+            }
+            Parsed::UdpSession {
+                session_id,
+                early_data,
+                quic_eof,
+            } => {
+                if let Some(q) = self.conns.get_mut(&ch) {
+                    q.header_streams.remove(&sid);
+                    if let Some(old) = q.udp_streams.remove(&session_id) {
+                        q.udp_sess_by_stream.remove(&old.stream_id);
+                        let _ = q.conn.send_stream(old.stream_id).reset(VarInt::from_u32(0));
+                        let _ = q.conn.recv_stream(old.stream_id).stop(VarInt::from_u32(0));
+                    }
+                    q.udp_sess_by_stream.insert(sid, session_id);
+                    q.udp_streams.insert(
+                        session_id,
+                        ServerUdpStream {
+                            stream_id: sid,
+                            rx_buf: early_data,
+                            pending_to_quic: Vec::new(),
+                            q_pos: 0,
+                        },
+                    );
+                }
+                self.total_streams_accepted += 1;
+                if !self.process_udp_stream_rx_buf(ch, session_id, now) || quic_eof {
+                    self.close_server_udp_stream(ch, sid, true);
                 }
             }
         }
@@ -1522,6 +1616,49 @@ impl ProxyServerEngine {
     }
 
     fn flush_quic_write_for_stream(&mut self, ch: ConnectionHandle, sid: StreamId) {
+        if let Some(&session_id) = self
+            .conns
+            .get(&ch)
+            .and_then(|q| q.udp_sess_by_stream.get(&sid))
+        {
+            let mut close_udp_st = false;
+            let mut drained = false;
+            if let Some(q) = self.conns.get_mut(&ch) {
+                if let Some(st) = q.udp_streams.get_mut(&session_id) {
+                    while st.q_pos < st.pending_to_quic.len() {
+                        match q
+                            .conn
+                            .send_stream(sid)
+                            .write(&st.pending_to_quic[st.q_pos..])
+                        {
+                            Ok(0) | Err(WriteError::Blocked) => break,
+                            Ok(n) => st.q_pos += n,
+                            Err(_) => {
+                                close_udp_st = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !close_udp_st && st.q_pos >= st.pending_to_quic.len() {
+                        st.pending_to_quic.clear();
+                        st.q_pos = 0;
+                        drained = true;
+                    }
+                }
+            }
+            if close_udp_st {
+                self.close_server_udp_stream(ch, sid, true);
+            } else if drained {
+                for is_v6 in [false, true] {
+                    if let Some(&utok) = self.tok_by_udp_sess.get(&(ch, session_id, is_v6)) {
+                        if !self.deferred_udp_reads.contains(&utok) {
+                            self.deferred_udp_reads.push_back(utok);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let Some(&tok) = self.tok_by_stream.get(&(ch, sid)) else {
             return;
         };
@@ -1758,7 +1895,12 @@ impl ProxyServerEngine {
         } else {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
         };
-        let mut sock = match make_udp_socket(bind_addr, SOCK_BUF_4MIB) {
+        let udp_sock_buf = if self.high_bdp {
+            8 * 1024 * 1024
+        } else {
+            SOCK_BUF_4MIB
+        };
+        let mut sock = match make_udp_socket(bind_addr, udp_sock_buf) {
             Ok(s) => s,
             Err(_) => return,
         };
@@ -1787,16 +1929,69 @@ impl ProxyServerEngine {
         );
     }
 
+    fn deliver_udp_to_outbound(
+        &mut self,
+        ch: ConnectionHandle,
+        delivered: Vec<DeliveredUdpPkt>,
+        now: Instant,
+    ) {
+        for d in delivered {
+            match d.addr {
+                TargetAddr::V4(ip, port) => {
+                    self.send_outbound_udp(
+                        ch,
+                        d.session_id,
+                        SocketAddr::new(IpAddr::V4(ip), port),
+                        &d.payload,
+                        now,
+                    );
+                }
+                TargetAddr::V6(ip, port) => {
+                    self.send_outbound_udp(
+                        ch,
+                        d.session_id,
+                        SocketAddr::new(IpAddr::V6(ip), port),
+                        &d.payload,
+                        now,
+                    );
+                }
+                TargetAddr::Domain(host, port) => match self.lookup_dns_cache(&host, port, now) {
+                    DnsCacheLookup::Positive(cached) => {
+                        self.send_outbound_udp(ch, d.session_id, cached, &d.payload, now);
+                    }
+                    DnsCacheLookup::Negative => {}
+                    DnsCacheLookup::Miss => {
+                        let _ = self.enqueue_dns_waiter(
+                            host,
+                            port,
+                            DnsWaiter::Udp {
+                                conn_handle: ch,
+                                session_id: d.session_id,
+                                payload: d.payload,
+                            },
+                        );
+                    }
+                },
+            }
+        }
+    }
+
     fn drain_incoming_datagrams(&mut self, ch: ConnectionHandle, now: Instant) {
         let mut items: Vec<(u32, TargetAddr, Vec<u8>)> = Vec::new();
+        let mut fec_delivered = Vec::new();
         if let Some(q) = self.conns.get_mut(&ch) {
             while let Some(raw) = q.conn.datagrams().recv() {
-                if let Some(frame) = decode_udp_datagram(&raw) {
+                if raw.first() == Some(&FEC_DGRAM_MAGIC) {
+                    q.fec_rx.on_fec_datagram(&raw, now, &mut fec_delivered);
+                } else if let Some(frame) = decode_udp_datagram(&raw) {
                     if let Some(complete) = q.udp_reassembler.push(frame, now) {
                         items.push(complete);
                     }
                 }
             }
+        }
+        if !fec_delivered.is_empty() {
+            self.deliver_udp_to_outbound(ch, fec_delivered, now);
         }
         for (sid, dst, payload) in items {
             match dst {
@@ -1839,23 +2034,227 @@ impl ProxyServerEngine {
         }
     }
 
+    fn close_server_udp_stream(&mut self, ch: ConnectionHandle, sid: StreamId, notify_quic: bool) {
+        let mut closed_session = None;
+        if let Some(q) = self.conns.get_mut(&ch) {
+            if let Some(session_id) = q.udp_sess_by_stream.remove(&sid) {
+                q.udp_streams.remove(&session_id);
+                closed_session = Some(session_id);
+            }
+            if notify_quic {
+                let _ = q.conn.send_stream(sid).reset(VarInt::from_u32(0));
+                let _ = q.conn.recv_stream(sid).stop(VarInt::from_u32(0));
+            }
+        }
+        if let Some(session_id) = closed_session {
+            for is_v6 in [false, true] {
+                if let Some(&utok) = self.tok_by_udp_sess.get(&(ch, session_id, is_v6)) {
+                    self.close_udp_outbound(utok);
+                }
+            }
+        }
+    }
+
+    fn process_udp_stream_rx_buf(
+        &mut self,
+        ch: ConnectionHandle,
+        session_id: u32,
+        now: Instant,
+    ) -> bool {
+        let mut frames: Vec<(TargetAddr, Vec<u8>)> = Vec::new();
+        let mut fec_delivered = Vec::new();
+        let mut malformed = false;
+        if let Some(q) = self.conns.get_mut(&ch) {
+            let use_fec = q.udp_fec_cap;
+            if let Some(st) = q.udp_streams.get_mut(&session_id) {
+                let mut pos = 0usize;
+                while pos < st.rx_buf.len() {
+                    match try_decode_udp_stream_frame(&st.rx_buf[pos..]) {
+                        Ok(Some((pkt_seq, addr, p_off, f_end))) => {
+                            let payload = st.rx_buf[pos + p_off..pos + f_end].to_vec();
+                            if use_fec {
+                                q.fec_rx.accept_logical_pkt(
+                                    session_id,
+                                    pkt_seq,
+                                    addr,
+                                    payload,
+                                    now,
+                                    &mut fec_delivered,
+                                );
+                            } else {
+                                frames.push((addr, payload));
+                            }
+                            pos += f_end;
+                        }
+                        Ok(None) => break,
+                        Err(()) => {
+                            malformed = true;
+                            break;
+                        }
+                    }
+                }
+                if pos > 0 {
+                    st.rx_buf.drain(..pos);
+                }
+            }
+        }
+        if malformed {
+            return false;
+        }
+        if !fec_delivered.is_empty() {
+            self.deliver_udp_to_outbound(ch, fec_delivered, now);
+        }
+        for (addr, payload) in frames {
+            match addr {
+                TargetAddr::V4(ip, port) => {
+                    self.send_outbound_udp(
+                        ch,
+                        session_id,
+                        SocketAddr::new(IpAddr::V4(ip), port),
+                        &payload,
+                        now,
+                    );
+                }
+                TargetAddr::V6(ip, port) => {
+                    self.send_outbound_udp(
+                        ch,
+                        session_id,
+                        SocketAddr::new(IpAddr::V6(ip), port),
+                        &payload,
+                        now,
+                    );
+                }
+                TargetAddr::Domain(host, port) => match self.lookup_dns_cache(&host, port, now) {
+                    DnsCacheLookup::Positive(cached) => {
+                        self.send_outbound_udp(ch, session_id, cached, &payload, now);
+                    }
+                    DnsCacheLookup::Negative => {}
+                    DnsCacheLookup::Miss => {
+                        let _ = self.enqueue_dns_waiter(
+                            host,
+                            port,
+                            DnsWaiter::Udp {
+                                conn_handle: ch,
+                                session_id,
+                                payload,
+                            },
+                        );
+                    }
+                },
+            }
+        }
+        true
+    }
+
+    fn pump_quic_to_outbound_udp(&mut self, ch: ConnectionHandle, sid: StreamId, now: Instant) {
+        let Some(&session_id) = self
+            .conns
+            .get(&ch)
+            .and_then(|q| q.udp_sess_by_stream.get(&sid))
+        else {
+            return;
+        };
+        let mut close_now = false;
+        let mut hit_quic_blocked = true;
+        if let Some(q) = self.conns.get_mut(&ch) {
+            if let Some(st) = q.udp_streams.get_mut(&session_id) {
+                let mut budget = STREAM_IO_BUDGET;
+                hit_quic_blocked = false;
+                if let Ok(mut chunks) = q.conn.recv_stream(sid).read(true) {
+                    while budget > 0 {
+                        match chunks.next(budget.min(32 * 1024)) {
+                            Ok(Some(chunk)) => {
+                                budget = budget.saturating_sub(chunk.bytes.len());
+                                st.rx_buf.extend_from_slice(&chunk.bytes);
+                            }
+                            Ok(None) | Err(ReadError::Reset(_)) => {
+                                close_now = true;
+                                hit_quic_blocked = true;
+                                break;
+                            }
+                            Err(ReadError::Blocked) => {
+                                hit_quic_blocked = true;
+                                break;
+                            }
+                        }
+                    }
+                    let _ = chunks.finalize();
+                } else {
+                    close_now = true;
+                    hit_quic_blocked = true;
+                }
+            }
+        }
+        if !self.process_udp_stream_rx_buf(ch, session_id, now) {
+            close_now = true;
+        }
+        if close_now {
+            self.close_server_udp_stream(ch, sid, true);
+        } else if !hit_quic_blocked && !self.deferred_quic_reads.contains(&(ch, sid)) {
+            self.deferred_quic_reads.push_back((ch, sid));
+        }
+    }
+
     fn handle_outbound_udp_readable(&mut self, tok: Token, now: Instant) {
+        let Some((ch, session_id)) = self
+            .udp_outbounds
+            .get(&tok)
+            .map(|u| (u.conn_handle, u.session_id))
+        else {
+            return;
+        };
+        if self.conns.get(&ch).is_some_and(|q| q.udp_fec_cap) {
+            self.handle_outbound_udp_readable_fec(tok, ch, session_id, now);
+            return;
+        }
+        if let Some(stream_id) = self
+            .conns
+            .get(&ch)
+            .and_then(|q| q.udp_streams.get(&session_id))
+            .map(|st| st.stream_id)
+        {
+            self.handle_outbound_udp_readable_stream(tok, ch, session_id, stream_id, now);
+            return;
+        }
+        let backpressured = self.conns.get_mut(&ch).is_some_and(|q| {
+            q.conn.datagrams().send_buffer_space() < self.quic_windows.dgram_buf_size / 4
+        });
+        if backpressured {
+            if !self.deferred_udp_reads.contains(&tok) {
+                self.deferred_udp_reads.push_back(tok);
+            }
+            return;
+        }
         let mut pkts: Vec<(ConnectionHandle, u32, SocketAddr, Vec<u8>)> = Vec::new();
+        let mut hit_would_block = true;
         if let Some(u) = self.udp_outbounds.get_mut(&tok) {
             u.last_active = now;
+            hit_would_block = false;
             let mut transient_errs = 0usize;
             while pkts.len() < 256 {
                 let (n, src) = match u.sock.recv_from(&mut self.udp_buf) {
                     Ok(v) => v,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        hit_would_block = true;
+                        break;
+                    }
                     Err(e) if is_transient_socket_err(&e) && transient_errs < 64 => {
                         transient_errs += 1;
                         continue;
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        hit_would_block = true;
+                        break;
+                    }
                 };
                 pkts.push((u.conn_handle, u.session_id, src, self.udp_buf[..n].to_vec()));
             }
+        }
+        if !hit_would_block
+            && self.udp_outbounds.contains_key(&tok)
+            && !self.deferred_udp_reads.contains(&tok)
+        {
+            self.deferred_udp_reads.push_back(tok);
         }
         for (ch, sid, src, payload) in pkts {
             if let Some(q) = self.conns.get_mut(&ch) {
@@ -1873,12 +2272,260 @@ impl ProxyServerEngine {
                     &payload,
                     max_dgram,
                 );
-                for frame in encoded {
-                    if q.conn.datagrams().send(Bytes::from(frame), false).is_ok() {
-                        self.total_udp_rx += 1;
+                let needed: usize = encoded.iter().map(|f| f.len() + 64).sum();
+                if q.conn.datagrams().send_buffer_space() >= needed {
+                    for frame in encoded {
+                        if q.conn.datagrams().send(Bytes::from(frame), false).is_ok() {
+                            self.total_udp_rx += 1;
+                        }
                     }
                 }
             }
+        }
+    }
+
+    fn handle_outbound_udp_readable_fec(
+        &mut self,
+        tok: Token,
+        ch: ConnectionHandle,
+        session_id: u32,
+        now: Instant,
+    ) {
+        let backpressured = self.conns.get_mut(&ch).is_some_and(|q| {
+            q.conn.datagrams().send_buffer_space() < self.quic_windows.dgram_buf_size / 4
+        });
+        if backpressured {
+            if self.udp_outbounds.contains_key(&tok) && !self.deferred_udp_reads.contains(&tok) {
+                self.deferred_udp_reads.push_back(tok);
+            }
+            return;
+        }
+        let mut pkts: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+        let mut hit_would_block = true;
+        if let Some(u) = self.udp_outbounds.get_mut(&tok) {
+            u.last_active = now;
+            hit_would_block = false;
+            let mut transient_errs = 0usize;
+            while pkts.len() < 128 {
+                match u.sock.recv_from(&mut self.udp_buf) {
+                    Ok((n, src)) => {
+                        pkts.push((src, self.udp_buf[..n].to_vec()));
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        hit_would_block = true;
+                        break;
+                    }
+                    Err(e) if is_transient_socket_err(&e) && transient_errs < 64 => {
+                        transient_errs += 1;
+                        continue;
+                    }
+                    Err(_) => {
+                        hit_would_block = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !hit_would_block
+            && self.udp_outbounds.contains_key(&tok)
+            && !self.deferred_udp_reads.contains(&tok)
+        {
+            self.deferred_udp_reads.push_back(tok);
+        }
+        if pkts.is_empty() {
+            return;
+        }
+        if let Some(q) = self.conns.get_mut(&ch) {
+            let max_dgram = q
+                .conn
+                .datagrams()
+                .max_size()
+                .unwrap_or(self.inner_mtu.saturating_sub(48) as usize);
+            let has_mirror_stream = q.udp_streams.contains_key(&session_id);
+            let mut fec_dgrams = Vec::with_capacity(pkts.len() * 3 + 8);
+            let mut mirror_buf = Vec::new();
+            for (src, payload) in &pkts {
+                let src_target = TargetAddr::from_socket_addr(*src);
+                if let Some((pkt_seq, mirror)) = q.fec_tx.push_udp_packet(
+                    session_id,
+                    &src_target,
+                    payload,
+                    max_dgram,
+                    now,
+                    &mut fec_dgrams,
+                ) {
+                    self.total_udp_rx += 1;
+                    if mirror && has_mirror_stream {
+                        encode_udp_stream_frame(pkt_seq, &src_target, payload, &mut mirror_buf);
+                    }
+                }
+            }
+            q.fec_tx.flush_pending(&mut fec_dgrams);
+            for dg in fec_dgrams {
+                let _ = q.conn.datagrams().send(Bytes::from(dg), false);
+            }
+            if !mirror_buf.is_empty() {
+                if let Some(st) = q.udp_streams.get_mut(&session_id) {
+                    if st.pending_to_quic.len() < 64 * 1024 {
+                        let s_id = st.stream_id;
+                        st.pending_to_quic.extend_from_slice(&mirror_buf);
+                        while st.q_pos < st.pending_to_quic.len() {
+                            match q
+                                .conn
+                                .send_stream(s_id)
+                                .write(&st.pending_to_quic[st.q_pos..])
+                            {
+                                Ok(0) | Err(WriteError::Blocked) => break,
+                                Ok(n) => st.q_pos += n,
+                                Err(_) => break,
+                            }
+                        }
+                        if st.q_pos >= st.pending_to_quic.len() {
+                            st.pending_to_quic.clear();
+                            st.q_pos = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_outbound_udp_readable_stream(
+        &mut self,
+        tok: Token,
+        ch: ConnectionHandle,
+        session_id: u32,
+        sid: StreamId,
+        now: Instant,
+    ) {
+        // 先尝试排空上次未刷完的帧尾，且严守外层 WebRTC 视频帧边界（burst_drained）
+        let mut close_st = false;
+        let mut must_defer = false;
+        if let Some(q) = self.conns.get_mut(&ch) {
+            if let Some(st) = q.udp_streams.get_mut(&session_id) {
+                while st.q_pos < st.pending_to_quic.len() {
+                    match q
+                        .conn
+                        .send_stream(sid)
+                        .write(&st.pending_to_quic[st.q_pos..])
+                    {
+                        Ok(0) | Err(WriteError::Blocked) => {
+                            must_defer = true;
+                            break;
+                        }
+                        Ok(n) => st.q_pos += n,
+                        Err(_) => {
+                            close_st = true;
+                            break;
+                        }
+                    }
+                }
+                if !close_st && st.q_pos >= st.pending_to_quic.len() {
+                    st.pending_to_quic.clear();
+                    st.q_pos = 0;
+                }
+            }
+            if !close_st && !must_defer && !q.burst_drained {
+                must_defer = true;
+            }
+        }
+        if close_st {
+            self.close_server_udp_stream(ch, sid, true);
+            return;
+        }
+        if must_defer {
+            if self.udp_outbounds.contains_key(&tok) && !self.deferred_udp_reads.contains(&tok) {
+                self.deferred_udp_reads.push_back(tok);
+            }
+            return;
+        }
+
+        // 与 TCP 流完全一致的 Chromium WebRTC 视频帧塑形预算（5..=10 满包 + 500..=979B 短尾包）
+        let mss = (self.inner_mtu as usize).saturating_sub(36).max(900);
+        let full_pkts = 5 + ((rand_u32() as usize) % 6);
+        let tail_bytes = 500 + ((rand_u32() as usize) % 480);
+        let frame_budget = (full_pkts * mss + tail_bytes).min(STREAM_IO_BUDGET);
+
+        let mut framed_buf = Vec::with_capacity(frame_budget + 2048);
+        let mut pkts_read = 0usize;
+        let mut hit_would_block = true;
+        if let Some(u) = self.udp_outbounds.get_mut(&tok) {
+            u.last_active = now;
+            hit_would_block = false;
+            let mut transient_errs = 0usize;
+            while framed_buf.len() < frame_budget && pkts_read < 256 {
+                match u.sock.recv_from(&mut self.udp_buf) {
+                    Ok((n, src)) => {
+                        encode_udp_stream_frame(
+                            0,
+                            &TargetAddr::from_socket_addr(src),
+                            &self.udp_buf[..n],
+                            &mut framed_buf,
+                        );
+                        pkts_read += 1;
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        hit_would_block = true;
+                        break;
+                    }
+                    Err(e) if is_transient_socket_err(&e) && transient_errs < 64 => {
+                        transient_errs += 1;
+                        continue;
+                    }
+                    Err(_) => {
+                        hit_would_block = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if pkts_read > 0 {
+            self.total_udp_rx += pkts_read as u64;
+        }
+        let mut total_written = 0usize;
+        let mut write_blocked = false;
+        if !framed_buf.is_empty() {
+            if let Some(q) = self.conns.get_mut(&ch) {
+                let mut written = 0usize;
+                while written < framed_buf.len() {
+                    match q.conn.send_stream(sid).write(&framed_buf[written..]) {
+                        Ok(0) | Err(WriteError::Blocked) => {
+                            write_blocked = true;
+                            break;
+                        }
+                        Ok(w) => {
+                            written += w;
+                            total_written += w;
+                        }
+                        Err(_) => {
+                            close_st = true;
+                            break;
+                        }
+                    }
+                }
+                if !close_st && write_blocked {
+                    if let Some(st) = q.udp_streams.get_mut(&session_id) {
+                        st.pending_to_quic.extend_from_slice(&framed_buf[written..]);
+                        st.q_pos = 0;
+                    }
+                }
+                if !close_st && !hit_would_block && total_written >= mss {
+                    q.burst_drained = false;
+                    q.burst_bytes_rem = q.burst_bytes_rem.saturating_add(total_written);
+                    q.burst_started_at = now;
+                }
+            }
+        }
+        if close_st {
+            self.close_server_udp_stream(ch, sid, true);
+            return;
+        }
+        if !hit_would_block
+            && !write_blocked
+            && self.udp_outbounds.contains_key(&tok)
+            && !self.deferred_udp_reads.contains(&tok)
+        {
+            self.deferred_udp_reads.push_back(tok);
         }
     }
 
@@ -1935,6 +2582,11 @@ impl ProxyServerEngine {
                                     burst_bytes_rem: 0,
                                     burst_started_at: now,
                                     header_streams: HashMap::with_capacity(16),
+                                    udp_streams: HashMap::new(),
+                                    udp_sess_by_stream: HashMap::new(),
+                                    udp_fec_cap: false,
+                                    fec_tx: UdpFecSender::new(),
+                                    fec_rx: UdpFecReceiver::new(),
                                     udp_reassembler: UdpFragReassembler::default(),
                                     next_frag_id: 1,
                                 },
@@ -2041,6 +2693,12 @@ impl ProxyServerEngine {
                     QuicEvent::Stream(StreamEvent::Readable { id }) => {
                         if self.tok_by_stream.contains_key(&(ch, id)) {
                             self.pump_quic_to_outbound_tcp(ch, id);
+                        } else if self
+                            .conns
+                            .get(&ch)
+                            .is_some_and(|q| q.udp_sess_by_stream.contains_key(&id))
+                        {
+                            self.pump_quic_to_outbound_udp(ch, id, now);
                         } else if self.has_tcp_dns_waiter(ch, id) {
                             let peer_reset = self
                                 .conns
@@ -2065,6 +2723,14 @@ impl ProxyServerEngine {
                         self.flush_quic_write_for_stream(ch, id);
                     }
                     QuicEvent::Stream(StreamEvent::Stopped { id, error_code }) => {
+                        if self
+                            .conns
+                            .get(&ch)
+                            .is_some_and(|q| q.udp_sess_by_stream.contains_key(&id))
+                        {
+                            self.close_server_udp_stream(ch, id, true);
+                            continue;
+                        }
                         // RFC 9000 §3.5 / quinn-proto: STOP_SENDING 必须立刻回发 RESET_STREAM，
                         // 否则本端 send 与对端 recv 槽位都将永久驻留并耗尽 1024 双向流配额！
                         if let Some(q) = self.conns.get_mut(&ch) {
@@ -2131,15 +2797,22 @@ impl ProxyServerEngine {
             outer.deliver_single(fa, &pkt, now);
         }
 
-        // 3.5) 执行一轮延迟的 QUIC->TCP 边缘触发续传
+        // 3.5) 执行一轮延迟的 QUIC->TCP/UDP 与 UDP 边缘触发（EPOLLET）续传
         let n_quic = self.deferred_quic_reads.len();
         for _ in 0..n_quic {
             if let Some((ch, sid)) = self.deferred_quic_reads.pop_front() {
                 if self.tok_by_stream.contains_key(&(ch, sid)) {
                     self.pump_quic_to_outbound_tcp(ch, sid);
+                } else if self
+                    .conns
+                    .get(&ch)
+                    .is_some_and(|q| q.udp_sess_by_stream.contains_key(&sid))
+                {
+                    self.pump_quic_to_outbound_udp(ch, sid, now);
                 }
             }
         }
+        let _ = self.pump_ready_deferred_udp_reads(now);
 
         // 4) 帧级流水线：保持每帧（5..=10 满包 + 500..=979B 真实短尾包）严格独立排空、零帧间黏连，
         // 同时在单次 drive() 与共享 sendmmsg tx_batch 内连续填充完当前 2ms Pacer 令牌桶，消除每 ~8 包折返 epoll 的瓶颈。
@@ -2158,7 +2831,16 @@ impl ProxyServerEngine {
             MAX_QUIC_TRANSMITS_PER_CONN
         };
         for round in 0..max_rounds {
-            let pumped = self.pump_ready_deferred_tcp_reads();
+            self.fair_udp_first = !self.fair_udp_first;
+            let pumped = if self.fair_udp_first {
+                let u = self.pump_ready_deferred_udp_reads(now);
+                let t = self.pump_ready_deferred_tcp_reads();
+                u || t
+            } else {
+                let t = self.pump_ready_deferred_tcp_reads();
+                let u = self.pump_ready_deferred_udp_reads(now);
+                t || u
+            };
             if round > 0 && !pumped {
                 break;
             }
@@ -2178,7 +2860,7 @@ impl ProxyServerEngine {
                     .get(tok)
                     .and_then(|o| self.conns.get(&o.conn_handle))
                     .is_none_or(|q| q.burst_drained)
-            });
+            }) || self.has_ready_deferred_udp_read();
             if !has_more_ready {
                 break;
             }
@@ -2193,15 +2875,35 @@ impl ProxyServerEngine {
                 .and_then(|o| self.conns.get(&o.conn_handle))
                 .is_none_or(|q| q.burst_drained)
         });
-        if self.more_tx_pending || has_ready_tcp_read || !self.deferred_quic_reads.is_empty() {
+        let has_ready_udp_read = self.has_ready_deferred_udp_read();
+        if self.more_tx_pending
+            || has_ready_tcp_read
+            || has_ready_udp_read
+            || !self.deferred_quic_reads.is_empty()
+        {
             return Duration::ZERO;
+        }
+        let fec_chs: Vec<ConnectionHandle> = self.conns.keys().copied().collect();
+        for ch in fec_chs {
+            let mut fec_exp = Vec::new();
+            if let Some(q) = self.conns.get_mut(&ch) {
+                q.fec_rx.drain_expired_reorders(now, &mut fec_exp);
+            }
+            if !fec_exp.is_empty() {
+                self.deliver_udp_to_outbound(ch, fec_exp, now);
+            }
         }
         let mut wait = Duration::from_secs(1);
         for q in self.conns.values_mut() {
+            if let Some(dl) = q.fec_rx.next_reorder_deadline() {
+                wait = wait.min(dl.saturating_duration_since(now));
+            }
             if let Some(t) = q.conn.poll_timeout() {
                 wait = wait.min(t.saturating_duration_since(now));
             }
-            if !q.burst_drained && !self.deferred_tcp_reads.is_empty() {
+            if !q.burst_drained
+                && (!self.deferred_tcp_reads.is_empty() || !self.deferred_udp_reads.is_empty())
+            {
                 let fuse = q.burst_started_at + Duration::from_millis(120);
                 wait = wait.min(fuse.saturating_duration_since(now));
             }
@@ -2233,6 +2935,58 @@ impl ProxyServerEngine {
         }
         while let Some(tok) = skipped_tcp.pop_back() {
             self.deferred_tcp_reads.push_front(tok);
+        }
+        pumped
+    }
+
+    fn is_udp_outbound_ready_for_read(&mut self, tok: Token) -> bool {
+        let Some((ch, session_id)) = self
+            .udp_outbounds
+            .get(&tok)
+            .map(|u| (u.conn_handle, u.session_id))
+        else {
+            return false;
+        };
+        let dgram_low_water = self.quic_windows.dgram_buf_size / 4;
+        self.conns.get_mut(&ch).is_some_and(|q| {
+            if q.udp_fec_cap {
+                q.conn.datagrams().send_buffer_space() >= dgram_low_water
+            } else if let Some(st) = q.udp_streams.get(&session_id) {
+                q.burst_drained && st.q_pos >= st.pending_to_quic.len()
+            } else {
+                q.conn.datagrams().send_buffer_space() >= dgram_low_water
+            }
+        })
+    }
+
+    fn has_ready_deferred_udp_read(&mut self) -> bool {
+        let toks: Vec<Token> = self.deferred_udp_reads.iter().copied().collect();
+        toks.into_iter()
+            .any(|t| self.is_udp_outbound_ready_for_read(t))
+    }
+
+    fn pump_ready_deferred_udp_reads(&mut self, now: Instant) -> bool {
+        let n_udp = self.deferred_udp_reads.len();
+        if n_udp == 0 {
+            return false;
+        }
+        let mut skipped = VecDeque::new();
+        let mut pumped = false;
+        for _ in 0..n_udp {
+            if let Some(tok) = self.deferred_udp_reads.pop_front() {
+                if !self.udp_outbounds.contains_key(&tok) {
+                    continue;
+                }
+                if self.is_udp_outbound_ready_for_read(tok) {
+                    self.handle_outbound_udp_readable(tok, now);
+                    pumped = true;
+                } else {
+                    skipped.push_back(tok);
+                }
+            }
+        }
+        while let Some(tok) = skipped.pop_back() {
+            self.deferred_udp_reads.push_front(tok);
         }
         pumped
     }

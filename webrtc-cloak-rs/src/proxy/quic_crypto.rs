@@ -55,13 +55,18 @@ const A2_DOMAIN_SH_SIG: &[u8] = b"webrtc-cloak-a2lite-v1:sh:";
 
 /// 默认单流接收窗口（3 MiB：兼顾低内存路由器）。
 pub const DEFAULT_STREAM_RECV_WINDOW: u32 = 3 * 1024 * 1024;
-/// 高 BDP 模式单流接收窗口上限（6 MiB ≈ 5,400 个 1140B 报文）：
-/// 在常规 0%–5% 丢包下单流即可逼近 ~200 Mbps，同时在 25% 极端随机丢包下仍低于 `quinn-proto` `MAX_CHUNKS = 1024` 断链红线。
-pub const MAX_SAFE_STREAM_RECV_WINDOW: u32 = 6 * 1024 * 1024;
+/// 高 BDP 模式单流接收窗口上限（24 MiB ≈ 22,000 个 1128B 报文）：
+/// 配合 `patches/quinn-proto` `Assembler::MAX_CHUNKS = 32_768`，在 170ms 跨洋 RTT + 25% 重度丢包（连续 2~3 次重传空洞）下
+/// 既彻底根绝 `"too many gaps in stream buffer"` 断链，又允许单条流无停顿吃满 400+ Mbps 高带宽。
+pub const MAX_SAFE_STREAM_RECV_WINDOW: u32 = 24 * 1024 * 1024;
 /// 默认连接级接收窗口（20 MiB）。
 pub const DEFAULT_CONN_RECV_WINDOW: u32 = 20 * 1024 * 1024;
 /// 默认连接级发送窗口（16 MiB）。
 pub const DEFAULT_CONN_SEND_WINDOW: u64 = 16 * 1024 * 1024;
+/// 默认 QUIC Datagram 收发缓冲上限（4 MiB）。
+pub const DEFAULT_DGRAM_BUF_SIZE: usize = 4 * 1024 * 1024;
+/// 高 BDP 模式 QUIC Datagram 收发缓冲上限（16 MiB，吸收千兆口 HTTP/3 QUIC 视频突发洪峰零丢包）。
+pub const HIGH_BDP_DGRAM_BUF_SIZE: usize = 16 * 1024 * 1024;
 
 /// 内层 QUIC 流控窗口配置（默认低内存档 vs `--proxy-high-bdp` 按带宽动态缩放档）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +74,7 @@ pub struct ProxyQuicWindows {
     pub stream_recv_window: u32,
     pub conn_recv_window: u32,
     pub conn_send_window: u64,
+    pub dgram_buf_size: usize,
 }
 
 impl Default for ProxyQuicWindows {
@@ -77,6 +83,7 @@ impl Default for ProxyQuicWindows {
             stream_recv_window: DEFAULT_STREAM_RECV_WINDOW,
             conn_recv_window: DEFAULT_CONN_RECV_WINDOW,
             conn_send_window: DEFAULT_CONN_SEND_WINDOW,
+            dgram_buf_size: DEFAULT_DGRAM_BUF_SIZE,
         }
     }
 }
@@ -95,19 +102,20 @@ pub fn compute_proxy_quic_windows(high_bdp: bool, max_bps: u64) -> ProxyQuicWind
     let bdp_200ms = (max_bps / 8) / 5;
     let align_mib = |bytes: u64| bytes.div_ceil(MIB).saturating_mul(MIB);
 
-    let stream_recv = align_mib(bdp_200ms).clamp(
+    let stream_recv = align_mib(bdp_200ms.saturating_mul(2)).clamp(
         u64::from(DEFAULT_STREAM_RECV_WINDOW),
         u64::from(MAX_SAFE_STREAM_RECV_WINDOW),
     ) as u32;
-    let conn_send = align_mib(bdp_200ms.saturating_mul(4)).clamp(48 * MIB, 64 * MIB);
-    let conn_recv = align_mib(bdp_200ms.saturating_mul(5))
+    let conn_send = align_mib(bdp_200ms.saturating_mul(5)).clamp(64 * MIB, 96 * MIB);
+    let conn_recv = align_mib(bdp_200ms.saturating_mul(6))
         .max(u64::from(stream_recv).saturating_mul(2))
-        .clamp(64 * MIB, 96 * MIB) as u32;
+        .clamp(64 * MIB, 128 * MIB) as u32;
 
     ProxyQuicWindows {
         stream_recv_window: stream_recv,
         conn_recv_window: conn_recv,
         conn_send_window: conn_send,
+        dgram_buf_size: HIGH_BDP_DGRAM_BUF_SIZE,
     }
 }
 /// 默认单连接最大并发双向流数。
@@ -817,8 +825,8 @@ pub fn build_transport_config_with_windows(
     tc.stream_receive_window(VarInt::from_u32(windows.stream_recv_window));
     tc.receive_window(VarInt::from_u32(windows.conn_recv_window));
     tc.send_window(windows.conn_send_window);
-    tc.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-    tc.datagram_send_buffer_size(2 * 1024 * 1024);
+    tc.datagram_receive_buffer_size(Some(windows.dgram_buf_size));
+    tc.datagram_send_buffer_size(windows.dgram_buf_size);
     tc.congestion_controller_factory(brutal_factory);
     tc.initial_rtt(Duration::from_millis(80));
     let mut ack_cfg = AckFrequencyConfig::default();

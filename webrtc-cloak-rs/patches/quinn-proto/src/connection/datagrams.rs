@@ -201,22 +201,31 @@ impl DatagramState {
     ///
     /// Returns whether a frame was written. At most `max_size` bytes will be written, including
     /// framing.
-    pub(super) fn write(&mut self, buf: &mut Vec<u8>, max_size: usize) -> bool {
-        let datagram = match self.outgoing.pop_front() {
-            Some(x) => x,
-            None => return false,
-        };
+    pub(super) fn write(
+        &mut self,
+        buf: &mut Vec<u8>,
+        max_size: usize,
+        already_sent_datagram: bool,
+    ) -> Option<bool> {
+        let is_fec_shard = self
+            .outgoing
+            .queue
+            .front()
+            .is_some_and(|d| d.data.first() == Some(&0xFE));
+        if already_sent_datagram && is_fec_shard {
+            // Keep each FEC shard fate-independent in its own outer packet.
+            return None;
+        }
+        let datagram = self.outgoing.pop_front()?;
 
         if buf.len() + datagram.size(true) > max_size {
-            // Future work: we could be more clever about cramming small datagrams into
-            // mostly-full packets when a larger one is queued first
             self.outgoing.push_front(datagram);
-            return false;
+            return None;
         }
 
         trace!(len = datagram.data.len(), "DATAGRAM");
         datagram.encode(true, buf);
-        true
+        Some(is_fec_shard)
     }
 
     pub(super) fn recv(&mut self) -> Option<Bytes> {

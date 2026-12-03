@@ -1,6 +1,6 @@
 //! 内嵌类 Hy2 代理协议线格式、带宽解析、UDP 分片重组与 CIDR ACL 规则引擎。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,10 @@ pub const CTRL_HELLO_LEN: usize = 19;
 
 /// TCP 代理双向流请求命令码。
 pub const STREAM_CMD_TCP: u8 = 0x01;
+/// UDP 会话双向流请求命令码：首部 `[0x02][session_id: u32 BE]`（5B），后续帧 `[TargetAddr][len: u16 BE][payload]`。
+pub const STREAM_CMD_UDP: u8 = 0x02;
+/// Control Stream 扩展能力位：支持 `STREAM_CMD_UDP` 内层 Brutal 可靠流承载 UDP。
+pub const CTRL_CAP_UDP_STREAM: u8 = 0x01;
 
 /// 服务端对 TCP 流请求的响应状态码。
 pub const STREAM_STATUS_OK: u8 = 0x00;
@@ -27,10 +31,10 @@ pub const ATYP_IPV6: u8 = 0x04;
 /// 内层地址最大域名长度（字节）。
 pub const MAX_DOMAIN_LEN: usize = 255;
 
-/// UDP 分片重组缓存上限（防止畸形分片耗尽内存）。
-const MAX_FRAG_ENTRIES: usize = 64;
-/// UDP 分片重组超时（秒）。
-const FRAG_TTL: Duration = Duration::from_secs(2);
+/// UDP 分片重组缓存上限（高带宽 QUIC/HTTP3 大包突发与跨洋微乱序下提供充裕缓冲，按需分配，空闲 0 内存）。
+const MAX_FRAG_ENTRIES: usize = 16_384;
+/// UDP 分片重组超时（覆盖 >4× 跨洋 RTT 乱序窗口，同时快速回收丢片孤儿防占坑）。
+const FRAG_TTL: Duration = Duration::from_millis(800);
 
 // ============================================================================
 // 目标地址编码 / 解码（与 RFC 1928 SOCKS5 线格式一致）
@@ -211,13 +215,16 @@ pub fn encode_udp_datagrams(
         pkt.extend_from_slice(payload);
         return vec![pkt];
     }
-    // 最多分 2 片（覆盖 <= 2500B 超长 DNSSEC / QUIC 报文，避免放大）
+    // 最多分 2 片（首片切满 max_chunk 使外层自然形成 ~1200B 满尺寸 WebRTC 视频帧包，尾片由 quinn-proto 自动拼帧）
     if payload.len() > max_chunk * 2 {
         return Vec::new();
     }
-    let mid = payload.len() / 2;
+    let first_len = max_chunk;
     let mut out = Vec::with_capacity(2);
-    for (idx, chunk) in [&payload[..mid], &payload[mid..]].iter().enumerate() {
+    for (idx, chunk) in [&payload[..first_len], &payload[first_len..]]
+        .iter()
+        .enumerate()
+    {
         let mut pkt = Vec::with_capacity(hdr_len + chunk.len());
         pkt.extend_from_slice(&session_id.to_be_bytes());
         pkt.extend_from_slice(&frag_id.to_be_bytes());
@@ -262,6 +269,50 @@ pub fn decode_udp_datagram(buf: &[u8]) -> Option<DecodedUdpFrame<'_>> {
     })
 }
 
+/// 将单个 UDP 数据报编码追加到 `STREAM_CMD_UDP` 流缓冲：`[pkt_seq: u32 BE][TargetAddr][payload_len: u16 BE][payload]`。
+pub fn encode_udp_stream_frame(pkt_seq: u32, addr: &TargetAddr, payload: &[u8], out: &mut Vec<u8>) {
+    if payload.len() > u16::MAX as usize {
+        return;
+    }
+    out.extend_from_slice(&pkt_seq.to_be_bytes());
+    addr.encode(out);
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+}
+
+/// 从 `STREAM_CMD_UDP` 接收缓冲起始位置尝试解析一帧：
+/// - `Ok(Some((pkt_seq, addr, payload_offset, frame_end)))`：完整帧就绪，`&buf[payload_offset..frame_end]` 即负载；
+/// - `Ok(None)`：字节尚不完整；
+/// - `Err(())`：非法地址头（流定界失步，需关闭流）。
+pub fn try_decode_udp_stream_frame(
+    buf: &[u8],
+) -> Result<Option<(u32, TargetAddr, usize, usize)>, ()> {
+    if buf.len() < 4 {
+        return Ok(None);
+    }
+    let pkt_seq = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    match TargetAddr::decode(&buf[4..])? {
+        None => {
+            if buf.len() > 304 {
+                Err(())
+            } else {
+                Ok(None)
+            }
+        }
+        Some((addr, alen)) => {
+            if buf.len() < 4 + alen + 2 {
+                return Ok(None);
+            }
+            let plen = u16::from_be_bytes([buf[4 + alen], buf[4 + alen + 1]]) as usize;
+            let total = 4 + alen + 2 + plen;
+            if buf.len() < total {
+                return Ok(None);
+            }
+            Ok(Some((pkt_seq, addr, 4 + alen + 2, total)))
+        }
+    }
+}
+
 struct PendingFrag {
     created_at: Instant,
     addr: TargetAddr,
@@ -269,10 +320,11 @@ struct PendingFrag {
     part: Vec<u8>,
 }
 
-/// 轻量 2 片 UDP 重组器（有容量硬上限与 2 秒 TTL）。
+/// 高吞吐 2 片 UDP 重组器（16,384 槽位上限 + VecDeque O(1) 过期/最老淘汰 + 800ms TTL）。
 #[derive(Default)]
 pub struct UdpFragReassembler {
     pending: HashMap<(u32, u16), PendingFrag>,
+    order: VecDeque<(u32, u16, Instant)>,
 }
 
 impl UdpFragReassembler {
@@ -297,20 +349,39 @@ impl UdpFragReassembler {
                     combined.extend_from_slice(frame.payload);
                     combined.extend_from_slice(&prev.part);
                 }
+                if self.order.len() > self.pending.len().saturating_mul(2) + 2048 {
+                    self.compact_order();
+                }
                 return Some((frame.session_id, prev.addr, combined));
             }
         }
-        if self.pending.len() >= MAX_FRAG_ENTRIES {
-            self.gc(now);
-            if self.pending.len() >= MAX_FRAG_ENTRIES {
-                if let Some(&oldest) = self
+        // O(1) 摊还清理队首已过期的孤儿半片
+        while let Some(&(sid, fid, ts)) = self.order.front() {
+            if now.saturating_duration_since(ts) <= FRAG_TTL {
+                break;
+            }
+            self.order.pop_front();
+            if self
+                .pending
+                .get(&(sid, fid))
+                .is_some_and(|p| p.created_at == ts)
+            {
+                self.pending.remove(&(sid, fid));
+            }
+        }
+        // 若仍在容量硬上限，O(1) 弹出队首最老的有效孤儿腾出槽位
+        while self.pending.len() >= MAX_FRAG_ENTRIES {
+            if let Some((sid, fid, ts)) = self.order.pop_front() {
+                if self
                     .pending
-                    .iter()
-                    .min_by_key(|(_, v)| v.created_at)
-                    .map(|(k, _)| k)
+                    .get(&(sid, fid))
+                    .is_some_and(|p| p.created_at == ts)
                 {
-                    self.pending.remove(&oldest);
+                    self.pending.remove(&(sid, fid));
                 }
+            } else {
+                self.pending.clear();
+                break;
             }
         }
         self.pending.insert(
@@ -322,12 +393,33 @@ impl UdpFragReassembler {
                 part: frame.payload.to_vec(),
             },
         );
+        self.order.push_back((key.0, key.1, now));
         None
     }
 
+    fn compact_order(&mut self) {
+        let pending = &self.pending;
+        self.order
+            .retain(|&(sid, fid, ts)| pending.get(&(sid, fid)).is_some_and(|p| p.created_at == ts));
+    }
+
     pub fn gc(&mut self, now: Instant) {
-        self.pending
-            .retain(|_, v| now.saturating_duration_since(v.created_at) <= FRAG_TTL);
+        while let Some(&(sid, fid, ts)) = self.order.front() {
+            if now.saturating_duration_since(ts) <= FRAG_TTL {
+                break;
+            }
+            self.order.pop_front();
+            if self
+                .pending
+                .get(&(sid, fid))
+                .is_some_and(|p| p.created_at == ts)
+            {
+                self.pending.remove(&(sid, fid));
+            }
+        }
+        if self.order.len() > self.pending.len().saturating_mul(2) + 1024 {
+            self.compact_order();
+        }
     }
 }
 

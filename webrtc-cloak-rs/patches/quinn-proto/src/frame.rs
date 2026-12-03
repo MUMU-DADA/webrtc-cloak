@@ -409,6 +409,75 @@ impl Ack {
         }
     }
 
+    pub fn encode_bounded<W: BufMut>(
+        delay: u64,
+        ranges: &ArrayRangeSet,
+        ecn: Option<&EcnCounts>,
+        buf: &mut W,
+        max_len: usize,
+    ) -> bool {
+        let mut iter = ranges.iter().rev();
+        let Some(first) = iter.next() else {
+            return false;
+        };
+        let largest = first.end - 1;
+        let first_size = first.end - first.start;
+        let ecn_len = if let Some(x) = ecn {
+            VarInt::from_u64(x.ect0).unwrap().size()
+                + VarInt::from_u64(x.ect1).unwrap().size()
+                + VarInt::from_u64(x.ce).unwrap().size()
+        } else {
+            0
+        };
+        let base_no_cnt = 1
+            + VarInt::from_u64(largest).unwrap().size()
+            + VarInt::from_u64(delay).unwrap().size()
+            + VarInt::from_u64(first_size - 1).unwrap().size()
+            + ecn_len;
+        if base_no_cnt + 1 > max_len {
+            return false;
+        }
+        let mut count = 1usize;
+        let mut blocks_bytes = 0usize;
+        let mut prev = first.start;
+        for block in iter {
+            let gap = prev - block.end - 1;
+            let size = block.end - block.start;
+            let step = VarInt::from_u64(gap).unwrap().size()
+                + VarInt::from_u64(size - 1).unwrap().size();
+            let next_cnt_len = VarInt::from_u64(count as u64).unwrap().size();
+            if base_no_cnt + next_cnt_len + blocks_bytes + step > max_len {
+                break;
+            }
+            blocks_bytes += step;
+            count += 1;
+            prev = block.start;
+        }
+
+        let mut rest = ranges.iter().rev();
+        let first = rest.next().unwrap();
+        buf.write(if ecn.is_some() {
+            FrameType::ACK_ECN
+        } else {
+            FrameType::ACK
+        });
+        buf.write_var(largest);
+        buf.write_var(delay);
+        buf.write_var(count as u64 - 1);
+        buf.write_var(first_size - 1);
+        let mut prev = first.start;
+        for block in rest.take(count - 1) {
+            let size = block.end - block.start;
+            buf.write_var(prev - block.end - 1);
+            buf.write_var(size - 1);
+            prev = block.start;
+        }
+        if let Some(x) = ecn {
+            x.encode(buf);
+        }
+        true
+    }
+
     pub fn iter(&self) -> AckIter<'_> {
         self.into_iter()
     }

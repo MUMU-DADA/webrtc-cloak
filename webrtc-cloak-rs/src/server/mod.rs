@@ -289,8 +289,7 @@ pub(crate) fn make_udp_socket(
     }
     #[cfg(not(unix))]
     let _ = reuse_port;
-    let _ = sock.set_recv_buffer_size(buf_bytes);
-    let _ = sock.set_send_buffer_size(buf_bytes);
+    crate::constants::set_sock_buffers_clamped(&socket2::SockRef::from(&sock), buf_bytes);
     sock.set_nonblocking(true)?;
     sock.bind(&bind_addr.into())?;
     if let Some(target) = connect_to {

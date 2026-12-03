@@ -308,6 +308,49 @@ pub fn enable_tcp_keepalive(stream: &mio::net::TcpStream) {
     let _ = sock.set_tcp_keepalive(&ka);
 }
 
+/// 跨平台安全设置套接字收发内核缓冲：
+/// Linux 内核会自动钳位至 `rmem_max`/`wmem_max` 并返回 `Ok(())`；
+/// macOS / BSD 在请求值超过 `sb_max`（如 `8 MiB`/`16 MiB` 超过 XNU 有效上限 `~7.1 MiB`）时
+/// 会直接返回 `ENOBUFS` 并保留极小默认值（UDP `SO_SNDBUF` 仅 `9 KiB`！），因此必须阶梯回退。
+pub fn set_sock_buffers_clamped(sock: &socket2::SockRef<'_>, buf_bytes: usize) {
+    const FALLBACKS: [usize; 6] = [
+        7 * 1024 * 1024,
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+        512 * 1024,
+        256 * 1024,
+    ];
+    if sock.set_recv_buffer_size(buf_bytes).is_err() {
+        for &sz in &FALLBACKS {
+            if sz < buf_bytes && sock.set_recv_buffer_size(sz).is_ok() {
+                break;
+            }
+        }
+    }
+    if sock.set_send_buffer_size(buf_bytes).is_err() {
+        for &sz in &FALLBACKS {
+            if sz < buf_bytes && sock.set_send_buffer_size(sz).is_ok() {
+                break;
+            }
+        }
+    }
+}
+
+/// 在非 Linux 平台（如 macOS / BSD，默认 TCP 缓冲仅 `128 KiB`）且启用 `high_bdp` 时放大本地/出站 TCP 缓冲；
+/// Linux 平台保持不锁定 `SO_RCVBUF`/`SO_SNDBUF`，交由内核 `tcp_moderate_rcvbuf` 自动扩窗。
+#[cfg(feature = "embedded-proxy")]
+#[inline]
+pub fn tune_high_bdp_tcp_stream(stream: &mio::net::TcpStream, high_bdp: bool) {
+    #[cfg(not(target_os = "linux"))]
+    if high_bdp {
+        let sock = socket2::SockRef::from(stream);
+        set_sock_buffers_clamped(&sock, SOCK_BUF_4MIB);
+    }
+    #[cfg(target_os = "linux")]
+    let _ = (stream, high_bdp);
+}
+
 /// 跨 32/64 位架构的 64 位原子计数器包装：
 /// 64 位原子平台（x86_64/aarch64/riscv64/loongarch64/powerpc64le/i686/armv7）零开销直通 `AtomicU64`；
 /// 无 64 位原子的 32 位目标（如 `armv5te` / `arm`）自动回退 `Mutex<u64>`。

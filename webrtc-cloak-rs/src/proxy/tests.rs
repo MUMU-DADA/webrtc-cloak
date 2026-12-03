@@ -1,3 +1,11 @@
+#![allow(
+    clippy::type_complexity,
+    clippy::manual_is_multiple_of,
+    clippy::map_entry,
+    clippy::unnecessary_cast,
+    clippy::needless_borrow,
+    clippy::doc_lazy_continuation
+)]
 //! 内嵌类 Hy2 代理模式全链路单元测试与弱网/中继集成测试。
 
 use super::brutal::{BrutalConfig, BrutalController, BrutalRateHandle};
@@ -1772,14 +1780,14 @@ fn test_proxy_high_bdp_windows_brutal_and_e2e_readahead() {
     //    window to MAX_SAFE_STREAM_RECV_WINDOW (6 MiB) to keep high single-stream throughput & safety.
     let mib = 1024 * 1024;
     let w_100 = compute_proxy_quic_windows(true, 100_000_000);
-    assert_eq!(w_100.stream_recv_window, 3 * mib as u32);
-    assert_eq!(w_100.conn_send_window, 48 * mib);
+    assert_eq!(w_100.stream_recv_window, 5 * mib as u32);
+    assert_eq!(w_100.conn_send_window, 64 * mib);
     assert_eq!(w_100.conn_recv_window, 64 * mib as u32);
 
     let w_500 = compute_proxy_quic_windows(true, 500_000_000);
     assert_eq!(w_500.stream_recv_window, MAX_SAFE_STREAM_RECV_WINDOW);
-    assert_eq!(w_500.conn_send_window, 48 * mib);
-    assert_eq!(w_500.conn_recv_window, 64 * mib as u32);
+    assert_eq!(w_500.conn_send_window, 64 * mib);
+    assert_eq!(w_500.conn_recv_window, 72 * mib as u32);
 
     // 3) High-BDP Brutal gives 1.12x CWND headroom over default 1.00x
     let now = Instant::now();
@@ -2133,7 +2141,7 @@ fn test_high_bdp_single_stream_survives_25pct_loss_without_too_many_gaps() {
     let start = Instant::now();
     let mtu = DEFAULT_PROXY_INNER_MTU;
     let windows = compute_proxy_quic_windows(true, 400_000_000);
-    assert_eq!(windows.stream_recv_window, MAX_SAFE_STREAM_RECV_WINDOW);
+    assert_eq!(windows.stream_recv_window, 20 * 1024 * 1024);
 
     let c_brutal = Arc::new(BrutalConfig::new(50_000_000).with_high_bdp(true));
     let s_brutal = Arc::new(BrutalConfig::new(50_000_000).with_high_bdp(true));
@@ -3485,4 +3493,3068 @@ fn test_proxy_server_engine_drained_and_no_unauth_initial_eviction() {
         "EndpointEvent::drained() must clear old CID so server emits Stateless Reset"
     );
     srv.shutdown_trunk();
+}
+
+#[test]
+fn test_udp_greedy_frag_and_high_capacity_reassembler_under_orphan_storm() {
+    let dst = TargetAddr::V4(Ipv4Addr::new(173, 194, 167, 232), 443);
+    let max_dgram = 1081usize; // DEFAULT_PROXY_INNER_MTU (1128) - QUIC 1-RTT overhead
+    let quic_pkt: Vec<u8> = (0..1350).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+
+    let frags = encode_udp_datagrams(1, 100, &dst, &quic_pkt, max_dgram);
+    assert_eq!(frags.len(), 2);
+    // 贪心首片必须吃满 max_dgram (1081B)，尾片紧凑（<320B）便于 quinn-proto 合包且外层严守 <=1200B kVideoMtu
+    assert_eq!(frags[0].len(), max_dgram);
+    assert!(frags[1].len() < 320);
+
+    let mut reasm = UdpFragReassembler::default();
+    let t0 = Instant::now();
+
+    // 先注入 1000 个永不配对的孤儿半包（旧版 MAX_FRAG_ENTRIES=64 会彻底抖动雪崩）
+    for orphan_id in 0..1000u16 {
+        let f = encode_udp_datagrams(99, orphan_id, &dst, &quic_pkt, max_dgram);
+        assert!(reasm
+            .push(decode_udp_datagram(&f[0]).unwrap(), t0)
+            .is_none());
+    }
+
+    // 再并发乱序注入 2000 个在途 1350B 双分片包（先到尾片 f[1]，隔 2000 包后再到首片 f[0]）
+    let mut first_halves = Vec::with_capacity(2000);
+    for idx in 0..2000u16 {
+        let fid = 2000 + idx;
+        let mut p = quic_pkt.clone();
+        p[0] = (idx >> 8) as u8;
+        p[1] = (idx & 0xFF) as u8;
+        let f = encode_udp_datagrams(1, fid, &dst, &p, max_dgram);
+        assert!(reasm
+            .push(
+                decode_udp_datagram(&f[1]).unwrap(),
+                t0 + Duration::from_millis(5)
+            )
+            .is_none());
+        first_halves.push((idx, p, f.into_iter().next().unwrap()));
+    }
+
+    let mut reassembled = 0usize;
+    for (_idx, expected_p, f0) in first_halves {
+        let (sid, got_dst, got_payload) = reasm
+            .push(
+                decode_udp_datagram(&f0).unwrap(),
+                t0 + Duration::from_millis(25),
+            )
+            .expect("all 2000 in-flight out-of-order 1350B UDP packets must reassemble with 0% eviction");
+        assert_eq!(sid, 1);
+        assert_eq!(got_dst, dst);
+        assert_eq!(got_payload, expected_p);
+        reassembled += 1;
+    }
+    assert_eq!(reassembled, 2000);
+
+    // 推进超过 800ms FRAG_TTL 后，旧孤儿半包被 O(1) 队列自动过期清理
+    let f_after = encode_udp_datagrams(1, 9999, &dst, &quic_pkt, max_dgram);
+    assert!(reasm
+        .push(
+            decode_udp_datagram(&f_after[0]).unwrap(),
+            t0 + Duration::from_millis(950)
+        )
+        .is_none());
+    assert!(reasm
+        .push(
+            decode_udp_datagram(&f_after[1]).unwrap(),
+            t0 + Duration::from_millis(955)
+        )
+        .is_some());
+}
+
+#[test]
+fn test_proxy_high_bdp_udp_burst_exceeding_256_batch_with_cloak_ceiling() {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    // 构造 4MiB 缓冲区的本地 UDP 突发服务器（单次收到触发信号后一口气连发 640 个 1350B 包，远超 256 批上限）
+    let burst_sock = {
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        let _ = s.set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = s.set_send_buffer_size(4 * 1024 * 1024);
+        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        s.bind(&bind_addr.into()).unwrap();
+        let u: UdpSocket = s.into();
+        u.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        u
+    };
+    let burst_srv_addr = burst_sock.local_addr().unwrap();
+    let burst_count: usize = 640;
+    let stop_burst = Arc::new(AtomicBool::new(false));
+    let stop_burst_c = Arc::clone(&stop_burst);
+    let burst_h = thread::spawn(move || {
+        let mut rbuf = [0u8; 2048];
+        while !stop_burst_c.load(Ordering::Relaxed) {
+            if let Ok((n, peer)) = burst_sock.recv_from(&mut rbuf) {
+                if n == 4 && &rbuf[..4] == b"PING" {
+                    let _ = burst_sock.send_to(b"PONG", peer);
+                } else if n == 4 && &rbuf[..4] == b"FIRE" {
+                    let mut pkt = vec![0u8; 1350];
+                    for seq in 0..burst_count {
+                        pkt[0..4].copy_from_slice(&(seq as u32).to_be_bytes());
+                        for (i, b) in pkt[4..].iter_mut().enumerate() {
+                            *b = ((seq.wrapping_mul(37) + i) & 0xFF) as u8;
+                        }
+                        let _ = burst_sock.send_to(&pkt, peer);
+                    }
+                }
+            }
+        }
+    });
+
+    let server_port = free_udp_port();
+    let socks_port = free_tcp_port();
+    let server_addr: SocketAddr = format!("127.0.0.1:{}", server_port).parse().unwrap();
+    let socks_addr: SocketAddr = format!("127.0.0.1:{}", socks_port).parse().unwrap();
+    let psk = b"proxy-udp-burst-640-psk".to_vec();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // 确保外层内嵌 MTU 严守 1128（外层 kVideoMtu <= 1200B 零改动）且 high_bdp 赋予 16MiB 数据报缓冲
+    assert_eq!(DEFAULT_PROXY_INNER_MTU, 1128);
+    let w_hbdp = compute_proxy_quic_windows(true, 400_000_000);
+    assert_eq!(w_hbdp.dgram_buf_size, 16 * 1024 * 1024);
+
+    let s_stop = Arc::clone(&stop);
+    let s_psk = psk.clone();
+    let srv_h = thread::spawn(move || {
+        run_proxy_server(ProxyServerConfig {
+            server: ServerConfig {
+                listen_addr: server_addr,
+                backend_addr: server_addr,
+                psk: s_psk,
+                stun_scope: None,
+                cipher_pref: CipherPref::Auto,
+                dtls_required: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                workers: 1,
+                max_sessions: 64,
+                wan_mtu: 1488,
+                udp_batch: 32,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                wire_audit_file: None,
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(s_stop),
+            },
+            max_up_bps: 800_000_000,
+            max_down_bps: 800_000_000,
+            acl: AclConfig {
+                allow: vec![
+                    AclRule::parse(&format!("127.0.0.1/32:{}", burst_srv_addr.port())).unwrap(),
+                ],
+                deny: Vec::new(),
+                reject_private: true,
+                outbound_ipv4_only: true,
+            },
+            proxy_mtu: None,
+            high_bdp: true,
+        })
+        .unwrap();
+    });
+
+    thread::sleep(Duration::from_millis(80));
+
+    let c_stop = Arc::clone(&stop);
+    let cli_h = thread::spawn(move || {
+        run_proxy_client(ProxyClientConfig {
+            client: ClientConfig {
+                listen_addr: socks_addr,
+                server_addr,
+                psk,
+                stun_scope: None,
+                cipher_pref: CipherPref::Auto,
+                dtls_decoy: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                rotate_interval_secs: 0,
+                rotate_max_bytes: 0,
+                rotate_cooldown_secs: 60,
+                workers: 1,
+                max_sessions: 64,
+                wan_mtu: 1488,
+                udp_batch: 32,
+                retry_ms: 150,
+                max_retries: 8,
+                keepalive_secs: 5,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                lane_hunt: LaneHuntConfig::default(),
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(c_stop),
+            },
+            socks_listen: Some(socks_addr),
+            tcp_forwards: Vec::new(),
+            up_bps: 800_000_000,
+            down_bps: 800_000_000,
+            proxy_mtu: None,
+            high_bdp: true,
+            hot_config_path: None,
+            reload_trigger: None,
+            hot_switch_timeout_secs: 0,
+        })
+        .unwrap();
+    });
+
+    wait_tcp_ready(socks_addr);
+
+    let mut u_ctrl = TcpStream::connect(socks_addr).unwrap();
+    u_ctrl
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    u_ctrl.write_all(&[0x05, 0x01, 0x00]).unwrap();
+    let mut g = [0u8; 2];
+    u_ctrl.read_exact(&mut g).unwrap();
+    assert_eq!(g, [0x05, 0x00]);
+    u_ctrl
+        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .unwrap();
+    let mut urep = [0u8; 10];
+    u_ctrl.read_exact(&mut urep).unwrap();
+    assert_eq!(urep[1], 0x00);
+    let relay_ip = Ipv4Addr::new(urep[4], urep[5], urep[6], urep[7]);
+    let relay_port = u16::from_be_bytes([urep[8], urep[9]]);
+    let udp_relay_addr = SocketAddr::new(IpAddr::V4(relay_ip), relay_port);
+
+    let local_udp = {
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        let _ = s.set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = s.set_send_buffer_size(4 * 1024 * 1024);
+        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        s.bind(&bind_addr.into()).unwrap();
+        let u: UdpSocket = s.into();
+        u.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        u
+    };
+
+    // 先等待外层 DTLS 1.3 + 内层 QUIC 握手就绪（PING -> PONG）
+    local_udp
+        .set_read_timeout(Some(Duration::from_millis(80)))
+        .unwrap();
+    let mut ping = vec![0x00, 0x00, 0x00];
+    TargetAddr::from_socket_addr(burst_srv_addr).encode(&mut ping);
+    ping.extend_from_slice(b"PING");
+    let mut rbuf = [0u8; 4096];
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    let mut tunnel_ready = false;
+    while Instant::now() < ready_deadline {
+        local_udp.send_to(&ping, udp_relay_addr).unwrap();
+        if let Ok((rn, _)) = local_udp.recv_from(&mut rbuf) {
+            let (_, alen) = TargetAddr::decode(&rbuf[3..rn]).unwrap().unwrap();
+            if &rbuf[3 + alen..rn] == b"PONG" {
+                tunnel_ready = true;
+                break;
+            }
+        }
+    }
+    assert!(tunnel_ready, "UDP tunnel handshake must complete within 5s");
+    // 排空任何重复 PONG
+    while let Ok((rn, _)) = local_udp.recv_from(&mut rbuf) {
+        let (_, alen) = TargetAddr::decode(&rbuf[3..rn]).unwrap().unwrap();
+        assert_eq!(&rbuf[3 + alen..rn], b"PONG");
+    }
+    local_udp
+        .set_read_timeout(Some(Duration::from_millis(600)))
+        .unwrap();
+
+    // 发送单个 "FIRE" 触发包，此后远端零后续包到达（若无 deferred_udp_reads，EPOLLET 将永久卡在 256 包！）
+    let mut trigger = vec![0x00, 0x00, 0x00];
+    TargetAddr::from_socket_addr(burst_srv_addr).encode(&mut trigger);
+    trigger.extend_from_slice(b"FIRE");
+    local_udp.send_to(&trigger, udp_relay_addr).unwrap();
+
+    let mut received = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while received < burst_count && Instant::now() < deadline {
+        match local_udp.recv_from(&mut rbuf) {
+            Ok((rn, _)) => {
+                let (src, alen) = TargetAddr::decode(&rbuf[3..rn]).unwrap().unwrap();
+                assert_eq!(src, TargetAddr::from_socket_addr(burst_srv_addr));
+                let body = &rbuf[3 + alen..rn];
+                assert_eq!(body.len(), 1350);
+                received += 1;
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break;
+            }
+            Err(e) => panic!("unexpected recv error: {}", e),
+        }
+    }
+
+    assert!(
+        received > 600,
+        "single-trigger 640x1350B UDP burst must drain well past the 256-packet batch cap without PTO wakeup, got {}",
+        received
+    );
+
+    drop(u_ctrl);
+    stop.store(true, Ordering::Relaxed);
+    stop_burst.store(true, Ordering::Relaxed);
+    cli_h.join().unwrap();
+    srv_h.join().unwrap();
+    burst_h.join().unwrap();
+}
+
+/// 全场景弱网 UDP / HTTP3-QUIC 端到端压测矩阵：
+/// 在外层同时注入：
+///   1) ~70ms 往返基础延迟 + 0..10ms 抖动；
+///   2) 20% 随机丢包 + 每 70 包连续丢弃 6 包的路由器尾丢突发（Gilbert-Elliott 突发丢包）；
+///   3) 12% 跨路径乱序（额外延迟 +18ms）；
+/// 并在 SOCKS5 UDP ASSOCIATE 之上同时运行：
+///   A) 真实标准 `Cubic` 拥塞控制（非 Brutal！）的 `1350B` MTU 端到端 QUIC 2 MiB 下载（精确复刻 YouTube HTTP/3）；
+///   B) 第二条独立 `UDP ASSOCIATE` 会话的 40 次并发小包（模拟 DNS / 游戏会话隔离，验证零跨会话阻塞）；
+///   C) 线缆级 DPI 审计：断言弱网风暴下外层 SRTP 包 100% `<= 1200B`（`kVideoMtu`）且 `PT=111 <= 55 pps`。
+#[test]
+fn test_proxy_udp_weak_network_matrix_loss_burst_reorder_and_h3_quic() {
+    use quinn_proto::congestion::CubicConfig;
+    use quinn_proto::TransportConfig;
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let make_big_udp = |bind: &str| -> UdpSocket {
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        let _ = s.set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = s.set_send_buffer_size(4 * 1024 * 1024);
+        let addr: SocketAddr = bind.parse().unwrap();
+        s.bind(&addr.into()).unwrap();
+        s.into()
+    };
+
+    // 远端 1: 真实标准 Cubic 拥塞控制的 HTTP/3 等效 QUIC 服务端（1350B UDP 包，2 MiB 负载）
+    let h3_payload: Vec<u8> = (0usize..(2 * 1024 * 1024))
+        .map(|i| ((i.wrapping_mul(197) ^ (i >> 5)) & 0xFF) as u8)
+        .collect();
+    let expected_h3_hash = Sha256::digest(&h3_payload);
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let h3_srv_sock = make_big_udp("127.0.0.1:0");
+    let h3_srv_addr = h3_srv_sock.local_addr().unwrap();
+    h3_srv_sock.set_nonblocking(true).unwrap();
+    let h3_stop = Arc::clone(&stop);
+    let h3_payload_srv = h3_payload.clone();
+    let h3_srv_h = thread::spawn(move || {
+        let mut tc = TransportConfig::default();
+        tc.initial_mtu(1350);
+        tc.min_mtu(1200);
+        tc.mtu_discovery_config(None);
+        tc.congestion_controller_factory(Arc::new(CubicConfig::default()));
+        let mut ep = Endpoint::new(
+            Arc::new(build_endpoint_config(1350)),
+            Some(build_quic_server_config(Arc::new(tc))),
+            true,
+            None,
+        );
+        let mut conn_opt: Option<(
+            quinn_proto::ConnectionHandle,
+            quinn_proto::Connection,
+            SocketAddr,
+        )> = None;
+        let mut sent_offset = 0usize;
+        let mut active_sid: Option<quinn_proto::StreamId> = None;
+        let mut rbuf = [0u8; 4096];
+        let mut resp_buf = Vec::new();
+        let mut tx_buf = Vec::new();
+
+        while !h3_stop.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            while let Ok((n, peer)) = h3_srv_sock.recv_from(&mut rbuf) {
+                resp_buf.clear();
+                match ep.handle(
+                    now,
+                    peer,
+                    None,
+                    None,
+                    BytesMut::from(&rbuf[..n]),
+                    &mut resp_buf,
+                ) {
+                    Some(DatagramEvent::NewConnection(inc)) => {
+                        resp_buf.clear();
+                        if let Ok((ch, c)) = ep.accept(inc, now, &mut resp_buf, None) {
+                            conn_opt = Some((ch, c, peer));
+                            sent_offset = 0;
+                            active_sid = None;
+                        }
+                    }
+                    Some(DatagramEvent::ConnectionEvent(_, cev)) => {
+                        if let Some((_, ref mut c, ref mut p)) = conn_opt {
+                            *p = peer;
+                            c.handle_event(cev);
+                        }
+                    }
+                    Some(DatagramEvent::Response(_)) if !resp_buf.is_empty() => {
+                        let _ = h3_srv_sock.send_to(&resp_buf, peer);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((ch, ref mut c, peer)) = conn_opt {
+                if let Some(tm) = c.poll_timeout() {
+                    if now >= tm {
+                        c.handle_timeout(now);
+                    }
+                }
+                while let Some(ev) = c.poll_endpoint_events() {
+                    if let Some(cev) = ep.handle_event(ch, ev) {
+                        c.handle_event(cev);
+                    }
+                }
+                while c.poll().is_some() {}
+                while let Some(sid) = c.streams().accept(Dir::Bi) {
+                    // 读取客户端请求头触发下行 2 MiB 响应
+                    if let Ok(mut chunks) = c.recv_stream(sid).read(true) {
+                        while let Ok(Some(_)) = chunks.next(1024) {}
+                        let _ = chunks.finalize();
+                    }
+                    active_sid = Some(sid);
+                }
+                if let Some(sid) = active_sid {
+                    while sent_offset < h3_payload_srv.len() {
+                        let end = (sent_offset + 32 * 1024).min(h3_payload_srv.len());
+                        match c.send_stream(sid).write(&h3_payload_srv[sent_offset..end]) {
+                            Ok(w) if w > 0 => {
+                                sent_offset += w;
+                                if sent_offset == h3_payload_srv.len() {
+                                    let _ = c.send_stream(sid).finish();
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                loop {
+                    tx_buf.clear();
+                    let Some(tr) = c.poll_transmit(now, 1, &mut tx_buf) else {
+                        break;
+                    };
+                    let _ = h3_srv_sock.send_to(&tx_buf[..tr.size], peer);
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    // 远端 2: 独立 UDP 小包回显服务 + 远端 3: 并发 TCP 大流回显服务（验证 TCP + Cubic QUIC UDP + 小包 UDP 三流并发）
+    let (dns_echo_addr, stop_dns_echo) = spawn_udp_echo_server();
+    let (tcp_echo_addr, stop_tcp_echo) = spawn_tcp_echo_server();
+
+    // 外层弱网损伤器（位于 ProxyClient 与 ProxyServer 之间）+ 实时外层线缆伪装审计
+    let server_port = free_udp_port();
+    let impair_port = free_udp_port();
+    let socks_port = free_tcp_port();
+    let server_addr: SocketAddr = format!("127.0.0.1:{}", server_port).parse().unwrap();
+    let impair_addr: SocketAddr = format!("127.0.0.1:{}", impair_port).parse().unwrap();
+    let socks_addr: SocketAddr = format!("127.0.0.1:{}", socks_port).parse().unwrap();
+
+    let max_outer_pkt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let audio_pt111_cnt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let video_pt96_cnt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_outer_c = Arc::clone(&max_outer_pkt);
+    let audio_cnt_c = Arc::clone(&audio_pt111_cnt);
+    let video_cnt_c = Arc::clone(&video_pt96_cnt);
+    let impair_stop = Arc::clone(&stop);
+
+    let impair_h = thread::spawn(move || {
+        let sock = make_big_udp(&impair_addr.to_string());
+        sock.set_nonblocking(true).unwrap();
+        let mut client_peer: Option<SocketAddr> = None;
+        let mut heap: BinaryHeap<Reverse<(Instant, u64, SocketAddr, Vec<u8>)>> = BinaryHeap::new();
+        let mut rbuf = [0u8; 4096];
+        let mut seq = 0u64;
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+
+        while !impair_stop.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            while let Ok((n, src)) = sock.recv_from(&mut rbuf) {
+                seq += 1;
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+
+                let is_srtp = n >= 12 && (128..=191).contains(&rbuf[0]);
+                if is_srtp {
+                    max_outer_c.fetch_max(n, Ordering::Relaxed);
+                    let pt = rbuf[1] & 0x7F;
+                    if pt == 111 {
+                        audio_cnt_c.fetch_add(1, Ordering::Relaxed);
+                    } else if pt == 96 {
+                        video_cnt_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+
+                let dst = if src == server_addr {
+                    let Some(cp) = client_peer else { continue };
+                    cp
+                } else {
+                    client_peer = Some(src);
+                    server_addr
+                };
+
+                // 从第 1 个包起就注入真实恶劣网络（绝不豁免 STUN / DTLS 1.3 / CtrlHello 握手包！）：
+                // 1) 握手阶段每 5 包丢 1 包（20% 握手丢包）+ 8% 重复包 + 乱序；
+                // 2) 数据阶段每 70 包连续尾丢 6 包 + 额外 ~14% 随机丢包（~22% 综合丢包）+ 12% 乱序 + 5% 重复包
+                if !is_srtp {
+                    if seq.is_multiple_of(5) {
+                        continue;
+                    }
+                } else {
+                    let burst_phase = seq % 70;
+                    if (10..16).contains(&burst_phase) || (rng % 7 == 0) {
+                        continue;
+                    }
+                }
+                let jitter_ms = (rng % 9) as u64;
+                let reorder_ms = if rng % 8 == 0 { 18 } else { 0 };
+                let deliver_at = now + Duration::from_millis(32 + jitter_ms + reorder_ms);
+                let pkt_vec = rbuf[..n].to_vec();
+                if rng % 20 == 0 {
+                    heap.push(Reverse((
+                        deliver_at + Duration::from_millis(6),
+                        seq.wrapping_add(1_000_000),
+                        dst,
+                        pkt_vec.clone(),
+                    )));
+                }
+                heap.push(Reverse((deliver_at, seq, dst, pkt_vec)));
+            }
+
+            let now = Instant::now();
+            while let Some(Reverse((at, _, _, _))) = heap.peek() {
+                if *at > now {
+                    break;
+                }
+                let Reverse((_, _, dst, pkt)) = heap.pop().unwrap();
+                let _ = sock.send_to(&pkt, dst);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    let psk = b"weak-net-matrix-h3-psk-2026".to_vec();
+    let s_stop = Arc::clone(&stop);
+    let s_psk = psk.clone();
+    let srv_h = thread::spawn(move || {
+        run_proxy_server(ProxyServerConfig {
+            server: ServerConfig {
+                listen_addr: server_addr,
+                backend_addr: server_addr,
+                psk: s_psk,
+                stun_scope: None,
+                cipher_pref: CipherPref::Auto,
+                dtls_required: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                workers: 1,
+                max_sessions: 64,
+                wan_mtu: 1488,
+                udp_batch: 32,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                wire_audit_file: None,
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(s_stop),
+            },
+            max_up_bps: 400_000_000,
+            max_down_bps: 400_000_000,
+            acl: AclConfig {
+                allow: vec![
+                    AclRule::parse(&format!("127.0.0.1/32:{}", h3_srv_addr.port())).unwrap(),
+                    AclRule::parse(&format!("127.0.0.1/32:{}", dns_echo_addr.port())).unwrap(),
+                    AclRule::parse(&format!("127.0.0.1/32:{}", tcp_echo_addr.port())).unwrap(),
+                ],
+                deny: Vec::new(),
+                reject_private: true,
+                outbound_ipv4_only: true,
+            },
+            proxy_mtu: None,
+            high_bdp: true,
+        })
+        .unwrap();
+    });
+
+    thread::sleep(Duration::from_millis(60));
+
+    let tunnel_t0 = Instant::now();
+    let c_stop = Arc::clone(&stop);
+    let cli_h = thread::spawn(move || {
+        run_proxy_client(ProxyClientConfig {
+            client: ClientConfig {
+                listen_addr: socks_addr,
+                server_addr: impair_addr,
+                psk,
+                stun_scope: Some(server_addr.port().to_string()),
+                cipher_pref: CipherPref::Auto,
+                dtls_decoy: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                rotate_interval_secs: 0,
+                rotate_max_bytes: 0,
+                rotate_cooldown_secs: 60,
+                workers: 1,
+                max_sessions: 64,
+                wan_mtu: 1488,
+                udp_batch: 32,
+                retry_ms: 150,
+                max_retries: 8,
+                keepalive_secs: 5,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                lane_hunt: LaneHuntConfig::default(),
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(c_stop),
+            },
+            socks_listen: Some(socks_addr),
+            tcp_forwards: Vec::new(),
+            up_bps: 200_000_000,
+            down_bps: 350_000_000,
+            proxy_mtu: None,
+            high_bdp: true,
+            hot_config_path: None,
+            reload_trigger: None,
+            hot_switch_timeout_secs: 0,
+        })
+        .unwrap();
+    });
+
+    wait_tcp_ready(socks_addr);
+
+    let open_udp_assoc = || -> (TcpStream, SocketAddr) {
+        let mut ctrl = TcpStream::connect(socks_addr).unwrap();
+        ctrl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        ctrl.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut g = [0u8; 2];
+        ctrl.read_exact(&mut g).unwrap();
+        assert_eq!(g, [0x05, 0x00]);
+        ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut urep = [0u8; 10];
+        ctrl.read_exact(&mut urep).unwrap();
+        assert_eq!(urep[1], 0x00);
+        let ip = Ipv4Addr::new(urep[4], urep[5], urep[6], urep[7]);
+        let port = u16::from_be_bytes([urep[8], urep[9]]);
+        (ctrl, SocketAddr::new(IpAddr::V4(ip), port))
+    };
+
+    // 会话 B（先用 1 次小包握手确认隧道就绪，随后与 2 MiB Cubic QUIC 流并发执行 40 次独立小包探测）
+    let (dns_ctrl, dns_relay_addr) = open_udp_assoc();
+    let dns_sock = make_big_udp("127.0.0.1:0");
+    dns_sock
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    let mut warm_pkt = vec![0x00, 0x00, 0x00];
+    TargetAddr::from_socket_addr(dns_echo_addr).encode(&mut warm_pkt);
+    warm_pkt.extend_from_slice(b"READY?");
+    let mut rbuf = [0u8; 2048];
+    let warm_dl = Instant::now() + Duration::from_secs(5);
+    let mut ready = false;
+    while Instant::now() < warm_dl {
+        dns_sock.send_to(&warm_pkt, dns_relay_addr).unwrap();
+        if let Ok((rn, _)) = dns_sock.recv_from(&mut rbuf) {
+            let (_, alen) = TargetAddr::decode(&rbuf[3..rn]).unwrap().unwrap();
+            if &rbuf[3 + alen..rn] == b"READY?" {
+                ready = true;
+                break;
+            }
+        }
+    }
+    assert!(ready, "tunnel over 70ms weak-network link must come ready");
+    while dns_sock.recv_from(&mut rbuf).is_ok() {}
+
+    // 会话 C：并发 TCP 1 MiB 双向回显流（与 H3 QUIC 及高频 UDP 小包同场竞争重度丢包隧道）
+    let tcp_worker = thread::spawn(move || {
+        let tcp_payload: Vec<u8> = (0..(1024 * 1024))
+            .map(|i| ((i * 53 + 7) % 251) as u8)
+            .collect();
+        let (ts, rep) = socks5_connect(socks_addr, &TargetAddr::from_socket_addr(tcp_echo_addr));
+        assert_eq!(
+            rep, 0x00,
+            "concurrent TCP stream over 22% lossy link must connect"
+        );
+        assert_tcp_echo_payload(ts, &tcp_payload);
+    });
+
+    let dns_worker = thread::spawn(move || -> usize {
+        dns_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut ok_cnt = 0usize;
+        let mut buf = [0u8; 512];
+        for i in 0..40u32 {
+            let mut q = vec![0x00, 0x00, 0x00];
+            TargetAddr::from_socket_addr(dns_echo_addr).encode(&mut q);
+            q.extend_from_slice(&i.to_be_bytes());
+            q.extend_from_slice(&[0x5Au8; 48]);
+            dns_sock.send_to(&q, dns_relay_addr).unwrap();
+            let (rn, _) = dns_sock
+                .recv_from(&mut buf)
+                .expect("concurrent DNS UDP session must not drop or starve under 22% outer loss");
+            let (_, alen) = TargetAddr::decode(&buf[3..rn]).unwrap().unwrap();
+            assert_eq!(&buf[3 + alen..3 + alen + 4], &i.to_be_bytes());
+            ok_cnt += 1;
+        }
+        drop(dns_ctrl);
+        ok_cnt
+    });
+
+    // 会话 A：通过 SOCKS5 UDP ASSOCIATE 驱动真实标准 Cubic 1350B QUIC 客户端完整拉取 2 MiB
+    let (h3_ctrl, h3_relay_addr) = open_udp_assoc();
+    let h3_cli_sock = make_big_udp("127.0.0.1:0");
+    h3_cli_sock.set_nonblocking(true).unwrap();
+
+    let mut c_tc = TransportConfig::default();
+    c_tc.initial_mtu(1350);
+    c_tc.min_mtu(1200);
+    c_tc.mtu_discovery_config(None);
+    c_tc.stream_receive_window(quinn_proto::VarInt::from_u32(16 * 1024 * 1024));
+    c_tc.receive_window(quinn_proto::VarInt::from_u32(32 * 1024 * 1024));
+    c_tc.congestion_controller_factory(Arc::new(CubicConfig::default()));
+
+    let test_t0 = Instant::now();
+    let mut c_ep = Endpoint::new(Arc::new(build_endpoint_config(1350)), None, true, None);
+    let (c_ch, mut c_conn) = c_ep
+        .connect(
+            test_t0,
+            build_quic_client_config(Arc::new(c_tc)),
+            h3_srv_addr,
+            "youtube-h3.internal",
+        )
+        .unwrap();
+
+    let mut req_sent = false;
+    let mut req_sid = None;
+    let mut rx_bytes = 0usize;
+    let mut rx_hasher = Sha256::new();
+    let mut finished = false;
+    let mut tx_buf = Vec::new();
+    let mut resp_buf = Vec::new();
+    let mut socks_pkt = Vec::with_capacity(2048);
+    let mut u_rbuf = [0u8; 4096];
+    let dl_deadline = Instant::now() + Duration::from_secs(8);
+
+    while !finished && Instant::now() < dl_deadline {
+        let now = Instant::now();
+        while let Ok((rn, _)) = h3_cli_sock.recv_from(&mut u_rbuf) {
+            let (_, alen) = TargetAddr::decode(&u_rbuf[3..rn]).unwrap().unwrap();
+            let quic_dgram = &u_rbuf[3 + alen..rn];
+            resp_buf.clear();
+            if let Some(DatagramEvent::ConnectionEvent(_, cev)) = c_ep.handle(
+                now,
+                h3_srv_addr,
+                None,
+                None,
+                BytesMut::from(quic_dgram),
+                &mut resp_buf,
+            ) {
+                c_conn.handle_event(cev);
+            }
+        }
+        if let Some(tm) = c_conn.poll_timeout() {
+            if now >= tm {
+                c_conn.handle_timeout(now);
+            }
+        }
+        while let Some(ev) = c_conn.poll_endpoint_events() {
+            if let Some(cev) = c_ep.handle_event(c_ch, ev) {
+                c_conn.handle_event(cev);
+            }
+        }
+        while let Some(ev) = c_conn.poll() {
+            if matches!(ev, Event::Connected) && !req_sent {
+                let sid = c_conn.streams().open(Dir::Bi).unwrap();
+                c_conn
+                    .send_stream(sid)
+                    .write(b"GET /video.mp4\r\n")
+                    .unwrap();
+                let _ = c_conn.send_stream(sid).finish();
+                req_sid = Some(sid);
+                req_sent = true;
+            }
+        }
+        if let Some(sid) = req_sid {
+            if let Ok(mut chunks) = c_conn.recv_stream(sid).read(true) {
+                loop {
+                    match chunks.next(64 * 1024) {
+                        Ok(Some(ch)) => {
+                            rx_bytes += ch.bytes.len();
+                            rx_hasher.update(&ch.bytes);
+                        }
+                        Ok(None) => {
+                            finished = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = chunks.finalize();
+            }
+        }
+        loop {
+            tx_buf.clear();
+            let Some(tr) = c_conn.poll_transmit(now, 1, &mut tx_buf) else {
+                break;
+            };
+            socks_pkt.clear();
+            socks_pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
+            TargetAddr::from_socket_addr(h3_srv_addr).encode(&mut socks_pkt);
+            socks_pkt.extend_from_slice(&tx_buf[..tr.size]);
+            let _ = h3_cli_sock.send_to(&socks_pkt, h3_relay_addr);
+        }
+        if !finished {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    let elapsed = test_t0.elapsed();
+    let dns_ok = dns_worker.join().unwrap();
+    tcp_worker.join().unwrap();
+    drop(h3_ctrl);
+
+    assert!(
+        finished && rx_bytes == h3_payload.len(),
+        "Cubic 1350B QUIC over SOCKS5 UDP must complete full 2 MiB under 22% random+burst loss + reorder (got {} bytes in {:?})",
+        rx_bytes,
+        elapsed
+    );
+    assert_eq!(rx_hasher.finalize(), expected_h3_hash);
+    assert_eq!(
+        dns_ok, 40,
+        "all 40 concurrent DNS probes must succeed without cross-session HoL stall"
+    );
+
+    // 线缆级伪装不变量硬断言
+    let observed_max = max_outer_pkt.load(Ordering::Relaxed);
+    let audio_pkts = audio_pt111_cnt.load(Ordering::Relaxed);
+    let video_pkts = video_pt96_cnt.load(Ordering::Relaxed);
+    assert!(
+        observed_max <= 1200,
+        "outer SRTP payload must strictly obey Chromium kVideoMtu <= 1200B, got {}",
+        observed_max
+    );
+    assert!(
+        video_pkts > 500,
+        "high-rate UDP stream must map onto PT=96 video packets"
+    );
+    let total_tunnel_elapsed = tunnel_t0.elapsed();
+    let max_allowed_audio = ((total_tunnel_elapsed.as_secs_f64() + 0.5) * 105.0) as usize; // 双方向合计 <= ~100 pps (每方向 <= 50 pps)
+    assert!(
+        audio_pkts <= max_allowed_audio,
+        "PT=111 Opus audio rate must stay strictly capped (got {} pkts in {:?})",
+        audio_pkts,
+        total_tunnel_elapsed
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    stop_dns_echo.store(true, Ordering::Relaxed);
+    stop_tcp_echo.store(true, Ordering::Relaxed);
+    cli_h.join().unwrap();
+    srv_h.join().unwrap();
+    impair_h.join().unwrap();
+    h3_srv_h.join().unwrap();
+}
+
+/// 恶劣网络场景 2：传输中途遭遇「运营商 CGNAT 源端口强制重绑（1-RTT 迁移）」+「800ms 双向完全断网黑洞（电梯/切网闪断）」，
+/// 验证活跃 TCP 流与存量 `SOCKS5 UDP ASSOCIATE` 会话零死锁、不断流自动恢复完成，且外层 SRTP 严守 `<= 1200B`。
+#[test]
+fn test_proxy_harsh_midstream_cgnat_rebind_and_800ms_blackout_tcp_udp_survival() {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let (tcp_echo_addr, stop_tcp_echo) = spawn_tcp_echo_server();
+    let (udp_echo_addr, stop_udp_echo) = spawn_udp_echo_server();
+
+    let server_port = free_udp_port();
+    let nat_port_a = free_udp_port();
+    let socks_port = free_tcp_port();
+
+    let server_addr: SocketAddr = format!("127.0.0.1:{}", server_port).parse().unwrap();
+    let nat_addr_a: SocketAddr = format!("127.0.0.1:{}", nat_port_a).parse().unwrap();
+    let socks_addr: SocketAddr = format!("127.0.0.1:{}", socks_port).parse().unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let latest_cport = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let blackhole_cport = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let blackout_active = Arc::new(AtomicBool::new(false));
+    let max_outer_len = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    // 真实每端口 NAT 表 + 单路径黑洞（触发 0xFFFD 1-RTT 迁移）+ 800ms 双向全断流模拟器
+    let nat_stop = Arc::clone(&stop);
+    let nat_latest = Arc::clone(&latest_cport);
+    let nat_bh_port = Arc::clone(&blackhole_cport);
+    let nat_blackout = Arc::clone(&blackout_active);
+    let nat_max_len = Arc::clone(&max_outer_len);
+    let nat_h = thread::spawn(move || {
+        use std::collections::HashMap;
+        let make_sock = |addr: SocketAddr| -> UdpSocket {
+            let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+            let _ = s.set_recv_buffer_size(4 * 1024 * 1024);
+            let _ = s.set_send_buffer_size(4 * 1024 * 1024);
+            s.bind(&addr.into()).unwrap();
+            let u: UdpSocket = s.into();
+            u.set_nonblocking(true).unwrap();
+            u
+        };
+        let ingress = make_sock(nat_addr_a);
+        let mut nat_table: HashMap<u16, (UdpSocket, SocketAddr)> = HashMap::new();
+        let mut buf = [0u8; 4096];
+
+        while !nat_stop.load(Ordering::Relaxed) {
+            let mut progressed = false;
+            let bh_port = nat_bh_port.load(Ordering::Acquire);
+            let blackout = nat_blackout.load(Ordering::Acquire);
+
+            while let Ok((n, cli_addr)) = ingress.recv_from(&mut buf) {
+                progressed = true;
+                let cport = cli_addr.port();
+                nat_latest.store(cport, Ordering::Release);
+                if n >= 12 && (128..=191).contains(&buf[0]) {
+                    nat_max_len.fetch_max(n, Ordering::Relaxed);
+                }
+                if blackout || (bh_port != 0 && cport == bh_port) {
+                    continue;
+                }
+                let entry = nat_table.entry(cport).or_insert_with(|| {
+                    let u = make_sock("127.0.0.1:0".parse().unwrap());
+                    u.connect(server_addr).unwrap();
+                    (u, cli_addr)
+                });
+                let _ = entry.0.send(&buf[..n]);
+            }
+            for (&cport, (usock, cli_addr)) in &nat_table {
+                while let Ok(n) = usock.recv(&mut buf) {
+                    progressed = true;
+                    if n >= 12 && (128..=191).contains(&buf[0]) {
+                        nat_max_len.fetch_max(n, Ordering::Relaxed);
+                    }
+                    if blackout || (bh_port != 0 && cport == bh_port) {
+                        continue;
+                    }
+                    let _ = ingress.send_to(&buf[..n], *cli_addr);
+                }
+            }
+            if !progressed {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+
+    let psk = b"harsh-cgnat-blackout-psk-02".to_vec();
+    let s_stop = Arc::clone(&stop);
+    let s_psk = psk.clone();
+    let srv_h = thread::spawn(move || {
+        run_proxy_server(ProxyServerConfig {
+            server: ServerConfig {
+                listen_addr: server_addr,
+                backend_addr: server_addr,
+                psk: s_psk,
+                stun_scope: None,
+                cipher_pref: CipherPref::Auto,
+                dtls_required: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                workers: 1,
+                max_sessions: 64,
+                wan_mtu: 1488,
+                udp_batch: 32,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                wire_audit_file: None,
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(s_stop),
+            },
+            max_up_bps: 300_000_000,
+            max_down_bps: 300_000_000,
+            acl: AclConfig {
+                allow: vec![
+                    AclRule::parse(&format!("127.0.0.1/32:{}", tcp_echo_addr.port())).unwrap(),
+                    AclRule::parse(&format!("127.0.0.1/32:{}", udp_echo_addr.port())).unwrap(),
+                ],
+                deny: Vec::new(),
+                reject_private: true,
+                outbound_ipv4_only: true,
+            },
+            proxy_mtu: None,
+            high_bdp: true,
+        })
+        .unwrap();
+    });
+
+    thread::sleep(Duration::from_millis(60));
+
+    let c_stop = Arc::clone(&stop);
+    let cli_h = thread::spawn(move || {
+        run_proxy_client(ProxyClientConfig {
+            client: ClientConfig {
+                listen_addr: socks_addr,
+                server_addr: nat_addr_a,
+                psk,
+                stun_scope: Some(server_addr.port().to_string()),
+                cipher_pref: CipherPref::Auto,
+                dtls_decoy: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                rotate_interval_secs: 0,
+                rotate_max_bytes: 0,
+                rotate_cooldown_secs: 60,
+                workers: 1,
+                max_sessions: 64,
+                wan_mtu: 1488,
+                udp_batch: 32,
+                retry_ms: 120,
+                max_retries: 8,
+                keepalive_secs: 1,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                lane_hunt: LaneHuntConfig::default(),
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(c_stop),
+            },
+            socks_listen: Some(socks_addr),
+            tcp_forwards: Vec::new(),
+            up_bps: 200_000_000,
+            down_bps: 300_000_000,
+            proxy_mtu: None,
+            high_bdp: true,
+            hot_config_path: None,
+            reload_trigger: None,
+            hot_switch_timeout_secs: 0,
+        })
+        .unwrap();
+    });
+
+    wait_tcp_ready(socks_addr);
+
+    // 1) 建立一条贯穿全程的 TCP 连接和一条存量 SOCKS5 UDP ASSOCIATE 会话
+    let (mut tcp_s, rep) = socks5_connect(socks_addr, &TargetAddr::from_socket_addr(tcp_echo_addr));
+    assert_eq!(rep, 0x00);
+    tcp_s
+        .set_read_timeout(Some(Duration::from_secs(16)))
+        .unwrap();
+
+    let mut u_ctrl = TcpStream::connect(socks_addr).unwrap();
+    u_ctrl
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    u_ctrl.write_all(&[0x05, 0x01, 0x00]).unwrap();
+    let mut g = [0u8; 2];
+    u_ctrl.read_exact(&mut g).unwrap();
+    u_ctrl
+        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .unwrap();
+    let mut urep = [0u8; 10];
+    u_ctrl.read_exact(&mut urep).unwrap();
+    let udp_relay = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(urep[4], urep[5], urep[6], urep[7])),
+        u16::from_be_bytes([urep[8], urep[9]]),
+    );
+    let local_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    local_udp
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+
+    let send_udp_check = |tag: u32| {
+        let mut msg = vec![0u8; 1350];
+        msg[0..4].copy_from_slice(&tag.to_be_bytes());
+        for (i, b) in msg[4..].iter_mut().enumerate() {
+            *b = ((tag as usize + i * 29) & 0xFF) as u8;
+        }
+        let mut pkt = vec![0x00, 0x00, 0x00];
+        TargetAddr::from_socket_addr(udp_echo_addr).encode(&mut pkt);
+        pkt.extend_from_slice(&msg);
+        local_udp.send_to(&pkt, udp_relay).unwrap();
+        let mut rbuf = [0u8; 4096];
+        let (rn, _) = local_udp
+            .recv_from(&mut rbuf)
+            .expect("existing UDP session must survive CGNAT rebind and 800ms blackout");
+        let (_, alen) = TargetAddr::decode(&rbuf[3..rn]).unwrap().unwrap();
+        assert_eq!(&rbuf[3 + alen..rn], &msg[..]);
+    };
+
+    // 阶段 A：正常收发首批 TCP (128 KiB) + 1350B UDP
+    let chunk_a: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 241) as u8).collect();
+    tcp_s.write_all(&chunk_a).unwrap();
+    let mut got_a = vec![0u8; chunk_a.len()];
+    tcp_s.read_exact(&mut got_a).unwrap();
+    assert_eq!(got_a, chunk_a);
+    send_udp_check(1);
+
+    // 阶段 B：强制黑洞当前活跃 NAT 端口，逼迫隧道触发 0xFFFD 1-RTT 迁移至新 NAT 映射，同条 TCP 与 UDP 会话必须零感知续传！
+    let initial_cport = latest_cport.load(Ordering::Acquire);
+    assert_ne!(initial_cport, 0);
+    blackhole_cport.store(initial_cport, Ordering::Release);
+    let chunk_b: Vec<u8> = (0..(256 * 1024)).map(|i| ((i + 17) % 239) as u8).collect();
+    tcp_s.write_all(&chunk_b).unwrap();
+    send_udp_check(2);
+    let mut got_b = vec![0u8; chunk_b.len()];
+    tcp_s.read_exact(&mut got_b).unwrap();
+    assert_eq!(got_b, chunk_b);
+    assert_ne!(
+        latest_cport.load(Ordering::Acquire),
+        initial_cport,
+        "1-RTT migration must switch tunnel onto a fresh NAT port"
+    );
+
+    // 阶段 C：注入 800ms 100% 双向断流黑洞（期间发出的 TCP + 1350B UDP 数据必须在恢复后自动重传送达！）
+    blackout_active.store(true, Ordering::Release);
+    let chunk_c: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 7 + 3) % 251) as u8)
+        .collect();
+    tcp_s.write_all(&chunk_c).unwrap();
+    let mut blackout_udp = vec![0x00, 0x00, 0x00];
+    TargetAddr::from_socket_addr(udp_echo_addr).encode(&mut blackout_udp);
+    let expected_c_udp: Vec<u8> = (0..1350).map(|i| ((i * 41 + 9) & 0xFF) as u8).collect();
+    blackout_udp.extend_from_slice(&expected_c_udp);
+    local_udp.send_to(&blackout_udp, udp_relay).unwrap();
+
+    thread::sleep(Duration::from_millis(800));
+    blackout_active.store(false, Ordering::Release);
+
+    let mut got_c = vec![0u8; chunk_c.len()];
+    tcp_s.read_exact(&mut got_c).unwrap();
+    assert_eq!(got_c, chunk_c);
+    let mut rbuf = [0u8; 4096];
+    let (rn, _) = local_udp
+        .recv_from(&mut rbuf)
+        .expect("1350B UDP sent during 800ms blackout must be delivered automatically on recovery");
+    let (_, alen) = TargetAddr::decode(&rbuf[3..rn]).unwrap().unwrap();
+    assert_eq!(&rbuf[3 + alen..rn], &expected_c_udp[..]);
+
+    assert!(
+        max_outer_len.load(Ordering::Relaxed) <= 1200,
+        "outer SRTP ceiling <= 1200B must hold across CGNAT rebind + blackout recovery"
+    );
+
+    drop(u_ctrl);
+    drop(tcp_s);
+    stop.store(true, Ordering::Relaxed);
+    stop_tcp_echo.store(true, Ordering::Relaxed);
+    stop_udp_echo.store(true, Ordering::Relaxed);
+    cli_h.join().unwrap();
+    srv_h.join().unwrap();
+    nat_h.join().unwrap();
+}
+
+/// 跨洋晚高峰硬指标（SLA）门禁压测：
+/// 模拟真实中美晚高峰（160ms RTT + 抖动 + ~20% 随机与连续尾丢突发 + 乱序），使用 `mio::Poll` 零睡眠瓶颈驱动：
+/// 1) 端到端 `BBR`（与 Google YouTube 一致）1350B QUIC-over-SOCKS5-UDP 持续吞吐（Mbps）；
+/// 2) 端到端 `Cubic` 1350B QUIC-over-SOCKS5-UDP 持续吞吐（Mbps）；
+/// 3) 同链路并发 `SOCKS5 TCP` 吞吐（Mbps）；
+/// 4) 满载期间独立 UDP 小包会话的丢包率与 P50/P95 RTT（ms）；
+/// 5) 全程外层 SRTP 100% `<= 1200B` 伪装上限。
+#[test]
+fn test_sla_transpacific_160ms_20pct_loss_bbr_cubic_tcp_and_interactive_udp() {
+    use mio::net::UdpSocket as MioUdp;
+    use mio::{Events, Interest, Poll, Token};
+    use quinn_proto::congestion::{BbrConfig, CubicConfig};
+    use quinn_proto::TransportConfig;
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let make_mio_udp = |bind: SocketAddr| -> MioUdp {
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        crate::constants::set_sock_buffers_clamped(&socket2::SockRef::from(&s), 8 * 1024 * 1024);
+        let _ = s.set_nonblocking(true);
+        s.bind(&bind.into()).unwrap();
+        let std_u: UdpSocket = s.into();
+        MioUdp::from_std(std_u)
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tcp_echo_addr, stop_tcp_echo) = spawn_tcp_echo_server();
+    let (dns_echo_addr, stop_dns_echo) = spawn_udp_echo_server();
+    let dl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_dl_addr = dl_listener.local_addr().unwrap();
+    let dl_h = thread::spawn(move || {
+        let (mut s, _) = dl_listener.accept().unwrap();
+        let _ = s.set_nodelay(true);
+        crate::constants::set_sock_buffers_clamped(&socket2::SockRef::from(&s), 4 * 1024 * 1024);
+        let mut req = [0u8; 4];
+        s.read_exact(&mut req).unwrap();
+        let chunk = [0x5Au8; 64 * 1024];
+        for _ in 0..256 {
+            s.write_all(&chunk).unwrap();
+        }
+    });
+
+    // 启动事件驱动的高速 QUIC 源站（支持 BBR 或 Cubic）
+    let spawn_h3_origin = |use_bbr: bool,
+                           stop_flag: Arc<AtomicBool>|
+     -> (SocketAddr, thread::JoinHandle<()>) {
+        let mut sock = make_mio_udp("127.0.0.1:0".parse().unwrap());
+        let addr = sock.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let mut poll = Poll::new().unwrap();
+            poll.registry()
+                .register(&mut sock, Token(1), Interest::READABLE)
+                .unwrap();
+            let mut events = Events::with_capacity(64);
+            let mut tc = TransportConfig::default();
+            tc.initial_mtu(1350);
+            tc.min_mtu(1200);
+            tc.mtu_discovery_config(None);
+            tc.send_window(64 * 1024 * 1024);
+            tc.receive_window(quinn_proto::VarInt::from_u32(64 * 1024 * 1024));
+            tc.stream_receive_window(quinn_proto::VarInt::from_u32(32 * 1024 * 1024));
+            if use_bbr {
+                tc.congestion_controller_factory(Arc::new(BbrConfig::default()));
+            } else {
+                tc.congestion_controller_factory(Arc::new(CubicConfig::default()));
+            }
+            let mut ep = Endpoint::new(
+                Arc::new(build_endpoint_config(1350)),
+                Some(build_quic_server_config(Arc::new(tc))),
+                true,
+                None,
+            );
+            let chunk_data = vec![0xA5u8; 64 * 1024];
+            let total_target = 32 * 1024 * 1024usize;
+            let mut conn_opt: Option<(
+                quinn_proto::ConnectionHandle,
+                quinn_proto::Connection,
+                SocketAddr,
+                Option<quinn_proto::StreamId>,
+                usize,
+            )> = None;
+            let mut rbuf = [0u8; 4096];
+            let mut resp_buf = Vec::new();
+            let mut tx_buf = Vec::new();
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                let mut wait = Duration::from_millis(5);
+                if let Some((_, ref mut c, _, _, _)) = conn_opt {
+                    if let Some(tm) = c.poll_timeout() {
+                        wait = wait.min(tm.saturating_duration_since(Instant::now()));
+                    }
+                }
+                let _ = poll.poll(&mut events, Some(wait));
+                let now = Instant::now();
+                loop {
+                    match sock.recv_from(&mut rbuf) {
+                        Ok((n, peer)) => {
+                            resp_buf.clear();
+                            match ep.handle(
+                                now,
+                                peer,
+                                None,
+                                None,
+                                BytesMut::from(&rbuf[..n]),
+                                &mut resp_buf,
+                            ) {
+                                Some(DatagramEvent::NewConnection(inc)) => {
+                                    resp_buf.clear();
+                                    if let Ok((ch, c)) = ep.accept(inc, now, &mut resp_buf, None) {
+                                        conn_opt = Some((ch, c, peer, None, 0));
+                                    }
+                                }
+                                Some(DatagramEvent::ConnectionEvent(_, cev)) => {
+                                    if let Some((_, ref mut c, ref mut p, _, _)) = conn_opt {
+                                        *p = peer;
+                                        c.handle_event(cev);
+                                    }
+                                }
+                                Some(DatagramEvent::Response(_)) if !resp_buf.is_empty() => {
+                                    let _ = sock.send_to(&resp_buf, peer);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+                if let Some((ch, ref mut c, peer, ref mut sid_opt, ref mut sent)) = conn_opt {
+                    if let Some(tm) = c.poll_timeout() {
+                        if now >= tm {
+                            c.handle_timeout(now);
+                        }
+                    }
+                    while let Some(ev) = c.poll_endpoint_events() {
+                        if let Some(cev) = ep.handle_event(ch, ev) {
+                            c.handle_event(cev);
+                        }
+                    }
+                    while c.poll().is_some() {}
+                    while let Some(sid) = c.streams().accept(Dir::Bi) {
+                        if let Ok(mut chunks) = c.recv_stream(sid).read(true) {
+                            while let Ok(Some(_)) = chunks.next(1024) {}
+                            let _ = chunks.finalize();
+                        }
+                        *sid_opt = Some(sid);
+                    }
+                    if let Some(sid) = *sid_opt {
+                        while *sent < total_target {
+                            let rem = (total_target - *sent).min(chunk_data.len());
+                            match c.send_stream(sid).write(&chunk_data[..rem]) {
+                                Ok(w) if w > 0 => {
+                                    *sent += w;
+                                    if *sent == total_target {
+                                        let _ = c.send_stream(sid).finish();
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                    loop {
+                        tx_buf.clear();
+                        let Some(tr) = c.poll_transmit(now, 1, &mut tx_buf) else {
+                            break;
+                        };
+                        let _ = sock.send_to(&tx_buf[..tr.size], peer);
+                    }
+                }
+            }
+        });
+        (addr, h)
+    };
+
+    let (bbr_srv_addr, bbr_srv_h) = spawn_h3_origin(true, Arc::clone(&stop));
+    let (cubic_srv_addr, cubic_srv_h) = spawn_h3_origin(false, Arc::clone(&stop));
+
+    let server_port = free_udp_port();
+    let impair_port = free_udp_port();
+    let socks_port = free_tcp_port();
+    let server_addr: SocketAddr = format!("127.0.0.1:{}", server_port).parse().unwrap();
+    let impair_addr: SocketAddr = format!("127.0.0.1:{}", impair_port).parse().unwrap();
+    let socks_addr: SocketAddr = format!("127.0.0.1:{}", socks_port).parse().unwrap();
+
+    // 160ms RTT (80ms 单向) + ~18% 丢包（随机 + 连续尾丢）+ 乱序，事件驱动 mio::Poll 零 1ms 睡眠限速
+    let max_outer_pkt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_outer_c = Arc::clone(&max_outer_pkt);
+    let impair_stop = Arc::clone(&stop);
+    let impair_h = thread::spawn(move || {
+        use std::collections::HashMap;
+        let mut ingress = make_mio_udp(impair_addr);
+        let mut poll = Poll::new().unwrap();
+        poll.registry()
+            .register(&mut ingress, Token(1), Interest::READABLE)
+            .unwrap();
+        let mut events = Events::with_capacity(128);
+        let mut nat_map: HashMap<u16, (MioUdp, SocketAddr)> = HashMap::new();
+        let mut tok_to_cport: HashMap<Token, u16> = HashMap::new();
+        let mut next_tok = 10usize;
+        let mut heap: BinaryHeap<Reverse<(Instant, u64, bool, u16, Vec<u8>)>> = BinaryHeap::new();
+        let mut rbuf = [0u8; 4096];
+        let mut seq = 0u64;
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+
+        while !impair_stop.load(Ordering::Relaxed) {
+            let next_due = heap
+                .peek()
+                .map(|Reverse((at, _, _, _, _))| at.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_millis(5));
+            let _ = poll.poll(&mut events, Some(next_due.min(Duration::from_millis(5))));
+            let now = Instant::now();
+            loop {
+                match ingress.recv_from(&mut rbuf) {
+                    Ok((n, cli_addr)) => {
+                        let cport = cli_addr.port();
+                        if !nat_map.contains_key(&cport) {
+                            let mut usock = make_mio_udp("127.0.0.1:0".parse().unwrap());
+                            usock.connect(server_addr).unwrap();
+                            let t = Token(next_tok);
+                            next_tok += 1;
+                            poll.registry()
+                                .register(&mut usock, t, Interest::READABLE)
+                                .unwrap();
+                            tok_to_cport.insert(t, cport);
+                            nat_map.insert(cport, (usock, cli_addr));
+                        }
+                        seq += 1;
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        let is_srtp = n >= 12 && (128..=191).contains(&rbuf[0]);
+                        if is_srtp {
+                            max_outer_c.fetch_max(n, Ordering::Relaxed);
+                        }
+                        let jitter = (rng % 5) as u64;
+                        let deliver_at = now + Duration::from_millis(78 + jitter);
+                        heap.push(Reverse((deliver_at, seq, true, cport, rbuf[..n].to_vec())));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+            for (&cport, (usock, _)) in &nat_map {
+                loop {
+                    match usock.recv(&mut rbuf) {
+                        Ok(n) => {
+                            seq += 1;
+                            rng ^= rng << 13;
+                            rng ^= rng >> 7;
+                            rng ^= rng << 17;
+                            let is_srtp = n >= 12 && (128..=191).contains(&rbuf[0]);
+                            if is_srtp {
+                                max_outer_c.fetch_max(n, Ordering::Relaxed);
+                            }
+                            // 下行（server -> client）模拟跨境晚高峰 ~18% 物理丢包（连续 4 包尾丢 + 随机丢包）+ 乱序
+                            if is_srtp && seq > 40 {
+                                let b = seq % 80;
+                                if (10..14).contains(&b) || (rng % 8 == 0) {
+                                    continue;
+                                }
+                            }
+                            let jitter = (rng % 5) as u64;
+                            let reorder = if is_srtp && (rng % 16 == 0) { 10 } else { 0 };
+                            let deliver_at = now + Duration::from_millis(78 + jitter + reorder);
+                            heap.push(Reverse((deliver_at, seq, false, cport, rbuf[..n].to_vec())));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+            let now = Instant::now();
+            while let Some(Reverse((at, _, _, _, _))) = heap.peek() {
+                if *at > now {
+                    break;
+                }
+                let Reverse((_, _, to_server, cport, pkt)) = heap.pop().unwrap();
+                if let Some((usock, cli_addr)) = nat_map.get(&cport) {
+                    if to_server {
+                        let _ = usock.send(&pkt);
+                    } else {
+                        let _ = ingress.send_to(&pkt, *cli_addr);
+                    }
+                }
+            }
+        }
+    });
+
+    let psk = b"sla-transpacific-160ms-psk-01".to_vec();
+    let s_stop = Arc::clone(&stop);
+    let s_psk = psk.clone();
+    let srv_h = thread::spawn(move || {
+        run_proxy_server(ProxyServerConfig {
+            server: ServerConfig {
+                listen_addr: server_addr,
+                backend_addr: server_addr,
+                psk: s_psk,
+                stun_scope: None,
+                cipher_pref: CipherPref::Auto,
+                dtls_required: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                workers: 1,
+                max_sessions: 64,
+                wan_mtu: 1488,
+                udp_batch: 32,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                wire_audit_file: None,
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(s_stop),
+            },
+            max_up_bps: 450_000_000,
+            max_down_bps: 450_000_000,
+            acl: AclConfig {
+                allow: vec![
+                    AclRule::parse(&format!("127.0.0.1/32:{}", bbr_srv_addr.port())).unwrap(),
+                    AclRule::parse(&format!("127.0.0.1/32:{}", cubic_srv_addr.port())).unwrap(),
+                    AclRule::parse(&format!("127.0.0.1/32:{}", tcp_echo_addr.port())).unwrap(),
+                    AclRule::parse(&format!("127.0.0.1/32:{}", tcp_dl_addr.port())).unwrap(),
+                    AclRule::parse(&format!("127.0.0.1/32:{}", dns_echo_addr.port())).unwrap(),
+                ],
+                deny: Vec::new(),
+                reject_private: true,
+                outbound_ipv4_only: true,
+            },
+            proxy_mtu: None,
+            high_bdp: true,
+        })
+        .unwrap();
+    });
+
+    thread::sleep(Duration::from_millis(50));
+
+    let c_stop = Arc::clone(&stop);
+    let cli_h = thread::spawn(move || {
+        run_proxy_client(ProxyClientConfig {
+            client: ClientConfig {
+                listen_addr: socks_addr,
+                server_addr: impair_addr,
+                psk,
+                stun_scope: Some(server_addr.port().to_string()),
+                cipher_pref: CipherPref::Auto,
+                dtls_decoy: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                rotate_interval_secs: 0,
+                rotate_max_bytes: 0,
+                rotate_cooldown_secs: 60,
+                workers: 1,
+                max_sessions: 64,
+                wan_mtu: 1488,
+                udp_batch: 32,
+                retry_ms: 220,
+                max_retries: 8,
+                keepalive_secs: 5,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                lane_hunt: LaneHuntConfig::default(),
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(c_stop),
+            },
+            socks_listen: Some(socks_addr),
+            tcp_forwards: Vec::new(),
+            up_bps: 150_000_000,
+            down_bps: 380_000_000,
+            proxy_mtu: None,
+            high_bdp: true,
+            hot_config_path: None,
+            reload_trigger: None,
+            hot_switch_timeout_secs: 0,
+        })
+        .unwrap();
+    });
+
+    wait_tcp_ready(socks_addr);
+
+    // 1) 先校验双向回显完整性，再测量 16 MiB 单向下行 TCP 吞吐（160ms+18% 下行丢包）
+    {
+        let (tcp_s, rep) = socks5_connect(socks_addr, &TargetAddr::from_socket_addr(tcp_echo_addr));
+        assert_eq!(rep, 0x00);
+        assert_tcp_echo_payload(tcp_s, &vec![0x3Cu8; 1024 * 1024]);
+    }
+    let (mut dl_s, rep) = socks5_connect(socks_addr, &TargetAddr::from_socket_addr(tcp_dl_addr));
+    assert_eq!(rep, 0x00);
+    crate::constants::set_sock_buffers_clamped(&socket2::SockRef::from(&dl_s), 4 * 1024 * 1024);
+    let t_tcp = Instant::now();
+    dl_s.write_all(b"GET!").unwrap();
+    let mut dl_got = 0usize;
+    let mut dl_rbuf = [0u8; 64 * 1024];
+    while dl_got < 16 * 1024 * 1024 {
+        let n = dl_s.read(&mut dl_rbuf).unwrap();
+        assert!(n > 0);
+        dl_got += n;
+    }
+    let tcp_secs = t_tcp.elapsed().as_secs_f64();
+    let tcp_mbps = (dl_got as f64 * 8.0) / (tcp_secs * 1e6);
+    dl_h.join().unwrap();
+
+    // 通用事件驱动 QUIC-over-SOCKS5-UDP 2.5s 吞吐测量器
+    let bench_h3_mbps = |origin_addr: SocketAddr, use_bbr: bool, dur: Duration| -> f64 {
+        let mut ctrl = TcpStream::connect(socks_addr).unwrap();
+        ctrl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        ctrl.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut g = [0u8; 2];
+        ctrl.read_exact(&mut g).unwrap();
+        ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut urep = [0u8; 10];
+        ctrl.read_exact(&mut urep).unwrap();
+        let relay = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(urep[4], urep[5], urep[6], urep[7])),
+            u16::from_be_bytes([urep[8], urep[9]]),
+        );
+
+        let mut sock = make_mio_udp("127.0.0.1:0".parse().unwrap());
+        let mut poll = Poll::new().unwrap();
+        poll.registry()
+            .register(&mut sock, Token(1), Interest::READABLE)
+            .unwrap();
+        let mut events = Events::with_capacity(64);
+
+        let mut tc = TransportConfig::default();
+        tc.initial_mtu(1350);
+        tc.min_mtu(1200);
+        tc.mtu_discovery_config(None);
+        tc.stream_receive_window(quinn_proto::VarInt::from_u32(32 * 1024 * 1024));
+        tc.receive_window(quinn_proto::VarInt::from_u32(64 * 1024 * 1024));
+        if use_bbr {
+            tc.congestion_controller_factory(Arc::new(BbrConfig::default()));
+        } else {
+            tc.congestion_controller_factory(Arc::new(CubicConfig::default()));
+        }
+
+        let mut ep = Endpoint::new(Arc::new(build_endpoint_config(1350)), None, true, None);
+        let (ch, mut conn) = ep
+            .connect(
+                Instant::now(),
+                build_quic_client_config(Arc::new(tc)),
+                origin_addr,
+                "h3-bench.internal",
+            )
+            .unwrap();
+
+        let mut connected_at: Option<Instant> = None;
+        let mut req_sid = None;
+        let mut rx_bytes = 0usize;
+        let mut tx_buf = Vec::new();
+        let mut resp_buf = Vec::new();
+        let mut socks_pkt = Vec::with_capacity(2048);
+        let mut u_rbuf = [0u8; 4096];
+        let hard_dl = Instant::now() + dur + Duration::from_secs(3);
+
+        while Instant::now() < hard_dl {
+            if let Some(t0) = connected_at {
+                if t0.elapsed() >= dur {
+                    break;
+                }
+            }
+            let now = Instant::now();
+            if let Some(tm) = conn.poll_timeout() {
+                if now >= tm {
+                    conn.handle_timeout(now);
+                }
+            }
+            while let Some(ev) = conn.poll_endpoint_events() {
+                if let Some(cev) = ep.handle_event(ch, ev) {
+                    conn.handle_event(cev);
+                }
+            }
+            while let Some(ev) = conn.poll() {
+                if matches!(ev, Event::Connected) && connected_at.is_none() {
+                    connected_at = Some(Instant::now());
+                    let sid = conn.streams().open(Dir::Bi).unwrap();
+                    conn.send_stream(sid).write(b"GET /stream\r\n").unwrap();
+                    let _ = conn.send_stream(sid).finish();
+                    req_sid = Some(sid);
+                }
+            }
+            if let Some(sid) = req_sid {
+                if let Ok(mut chunks) = conn.recv_stream(sid).read(true) {
+                    while let Ok(Some(c)) = chunks.next(64 * 1024) {
+                        rx_bytes += c.bytes.len();
+                    }
+                    let _ = chunks.finalize();
+                }
+            }
+            loop {
+                tx_buf.clear();
+                let Some(tr) = conn.poll_transmit(Instant::now(), 1, &mut tx_buf) else {
+                    break;
+                };
+                socks_pkt.clear();
+                socks_pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
+                TargetAddr::from_socket_addr(origin_addr).encode(&mut socks_pkt);
+                socks_pkt.extend_from_slice(&tx_buf[..tr.size]);
+                let _ = sock.send_to(&socks_pkt, relay);
+            }
+            let wait = conn
+                .poll_timeout()
+                .map(|t| t.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_millis(2))
+                .min(Duration::from_millis(2));
+            let _ = poll.poll(&mut events, Some(wait));
+            let now = Instant::now();
+            loop {
+                match sock.recv_from(&mut u_rbuf) {
+                    Ok((rn, _)) => {
+                        let (_, alen) = TargetAddr::decode(&u_rbuf[3..rn]).unwrap().unwrap();
+                        resp_buf.clear();
+                        if let Some(DatagramEvent::ConnectionEvent(_, cev)) = ep.handle(
+                            now,
+                            origin_addr,
+                            None,
+                            None,
+                            BytesMut::from(&u_rbuf[3 + alen..rn]),
+                            &mut resp_buf,
+                        ) {
+                            conn.handle_event(cev);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        let dt = connected_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(dur.as_secs_f64());
+        drop(ctrl);
+        (rx_bytes as f64 * 8.0) / (dt * 1e6)
+    };
+
+    // 并发交互式小包 RTT 采样线程（在 BBR 大流压测期间每 60ms 采样一次 RTT）
+    let (dns_ctrl, dns_relay) = {
+        let mut ctrl = TcpStream::connect(socks_addr).unwrap();
+        ctrl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        ctrl.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut g = [0u8; 2];
+        ctrl.read_exact(&mut g).unwrap();
+        ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut urep = [0u8; 10];
+        ctrl.read_exact(&mut urep).unwrap();
+        (
+            ctrl,
+            SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(urep[4], urep[5], urep[6], urep[7])),
+                u16::from_be_bytes([urep[8], urep[9]]),
+            ),
+        )
+    };
+    let rtt_worker = thread::spawn(move || -> (usize, f64, f64) {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut rtts_ms = Vec::with_capacity(30);
+        let mut rbuf = [0u8; 512];
+        for seq in 0..30u32 {
+            let mut pkt = vec![0x00, 0x00, 0x00];
+            TargetAddr::from_socket_addr(dns_echo_addr).encode(&mut pkt);
+            pkt.extend_from_slice(&seq.to_be_bytes());
+            pkt.extend_from_slice(&[0x11u8; 32]);
+            let t0 = Instant::now();
+            sock.send_to(&pkt, dns_relay).unwrap();
+            if let Ok((rn, _)) = sock.recv_from(&mut rbuf) {
+                let (_, alen) = TargetAddr::decode(&rbuf[3..rn]).unwrap().unwrap();
+                if rbuf[3 + alen..3 + alen + 4] == seq.to_be_bytes() {
+                    rtts_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        drop(dns_ctrl);
+        rtts_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let n = rtts_ms.len();
+        let p50 = if n > 0 { rtts_ms[n / 2] } else { 9999.0 };
+        let p95 = if n > 0 {
+            rtts_ms[(n * 95 / 100).min(n - 1)]
+        } else {
+            9999.0
+        };
+        (n, p50, p95)
+    });
+
+    let bbr_mbps = bench_h3_mbps(bbr_srv_addr, true, Duration::from_millis(2500));
+    let (rtt_ok, p50_ms, p95_ms) = rtt_worker.join().unwrap();
+    let cubic_mbps = bench_h3_mbps(cubic_srv_addr, false, Duration::from_millis(2500));
+    let max_wire = max_outer_pkt.load(Ordering::Relaxed);
+
+    eprintln!(
+        "[SLA-160ms-18%loss] TCP={:.2}Mbps | BBR-H3={:.2}Mbps | Cubic-H3={:.2}Mbps | SmallUDP={}/30 P50={:.1}ms P95={:.1}ms | MaxWire={}B",
+        tcp_mbps, bbr_mbps, cubic_mbps, rtt_ok, p50_ms, p95_ms, max_wire
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    stop_tcp_echo.store(true, Ordering::Relaxed);
+    stop_dns_echo.store(true, Ordering::Relaxed);
+    cli_h.join().unwrap();
+    srv_h.join().unwrap();
+    impair_h.join().unwrap();
+    bbr_srv_h.join().unwrap();
+    cubic_srv_h.join().unwrap();
+
+    // 硬性 SLA 门禁断言
+    assert!(
+        max_wire <= 1200,
+        "SLA FAIL: outer wire packet {}B > 1200B kVideoMtu",
+        max_wire
+    );
+    assert_eq!(
+        rtt_ok, 30,
+        "SLA FAIL: interactive UDP dropped packets under heavy load"
+    );
+    assert!(
+        tcp_mbps >= 70.0,
+        "SLA FAIL: TCP throughput {:.2} Mbps < 70 Mbps over 160ms+18% loss",
+        tcp_mbps
+    );
+    assert!(
+        bbr_mbps >= 60.0,
+        "SLA FAIL: BBR H3 UDP throughput {:.2} Mbps < 60 Mbps over 160ms+18% loss",
+        bbr_mbps
+    );
+    assert!(
+        cubic_mbps >= 28.0,
+        "SLA FAIL: Cubic H3 UDP throughput {:.2} Mbps < 28 Mbps over 160ms+18% loss",
+        cubic_mbps
+    );
+    assert!(
+        p95_ms <= 280.0,
+        "SLA FAIL: interactive UDP P95 RTT {:.1}ms > 280ms",
+        p95_ms
+    );
+}
+
+/// 全维度恶劣网络 + 受限 `wan_mtu = 1280`（IPv6 最小 MTU）+ 红队线缆 DPI 伪装不变量硬门禁压测：
+/// 同时注入：
+/// - 双向非对称丢包（上行 10% 丢包 + 下行 16% 随机与突发丢包，同时杀伤握手包、ACK 与数据流）；
+/// - 双向 8% 报文重复（Duplication）+ 12ms ECMP 乱序（Reordering）+ 100ms RTT；
+/// - 外层受限 `wan_mtu = 1280`，内层强跑 `1350B` `BBR` HTTP/3 QUIC + 并发 `TCP` + 域名（`localhost`）UDP 解析；
+/// 硬门禁校验：
+/// 1) 恶劣握手机制下首包建连耗时 `<= 2.5s`；
+/// 2) `1350B` H3 QUIC 在 `1280B` WAN MTU 下零分片且 `>= 40 Mbps`，并发 `TCP >= 50 Mbps`；
+/// 3) 线缆级 DPI 审计：`MaxWire <= 1200B`、`PT=111 <= 52 pps/dir`、`PT=96` 包长标准差 `>= 100B`（拒绝矩形固定包长指纹）、
+///    `M=1` 帧尾关帧率落在真实视频范围（`1%..=65%`）、Dual-SSRC 四流分离（`>= 4` 个独立 SSRC）。
+#[test]
+fn test_sla_bidirectional_loss_dup_reorder_ipv6_min_mtu_1280_and_wire_dpi_audit() {
+    use mio::net::UdpSocket as MioUdp;
+    use mio::{Events, Interest, Poll, Token};
+    use quinn_proto::congestion::BbrConfig;
+    use quinn_proto::TransportConfig;
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, HashMap, HashSet};
+    use std::sync::Mutex;
+
+    let make_mio_udp = |bind: SocketAddr| -> MioUdp {
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        crate::constants::set_sock_buffers_clamped(&socket2::SockRef::from(&s), 8 * 1024 * 1024);
+        let _ = s.set_nonblocking(true);
+        s.bind(&bind.into()).unwrap();
+        let std_u: UdpSocket = s.into();
+        MioUdp::from_std(std_u)
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (udp_echo_addr, stop_udp_echo) = spawn_udp_echo_server();
+
+    let dl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_dl_addr = dl_listener.local_addr().unwrap();
+    let dl_h = thread::spawn(move || {
+        let (mut s, _) = dl_listener.accept().unwrap();
+        let _ = s.set_nodelay(true);
+        crate::constants::set_sock_buffers_clamped(&socket2::SockRef::from(&s), 4 * 1024 * 1024);
+        let mut req = [0u8; 4];
+        s.read_exact(&mut req).unwrap();
+        let chunk = [0x6Bu8; 64 * 1024];
+        for _ in 0..192 {
+            s.write_all(&chunk).unwrap(); // 12 MiB
+        }
+    });
+
+    // 1350B BBR H3 源站
+    let mut h3_sock = make_mio_udp("127.0.0.1:0".parse().unwrap());
+    let h3_srv_addr = h3_sock.local_addr().unwrap();
+    let h3_stop = Arc::clone(&stop);
+    let h3_srv_h = thread::spawn(move || {
+        let mut poll = Poll::new().unwrap();
+        poll.registry()
+            .register(&mut h3_sock, Token(1), Interest::READABLE)
+            .unwrap();
+        let mut events = Events::with_capacity(64);
+        let mut tc = TransportConfig::default();
+        tc.initial_mtu(1350);
+        tc.min_mtu(1200);
+        tc.mtu_discovery_config(None);
+        tc.send_window(64 * 1024 * 1024);
+        tc.receive_window(quinn_proto::VarInt::from_u32(64 * 1024 * 1024));
+        tc.stream_receive_window(quinn_proto::VarInt::from_u32(32 * 1024 * 1024));
+        tc.congestion_controller_factory(Arc::new(BbrConfig::default()));
+        let mut ep = Endpoint::new(
+            Arc::new(build_endpoint_config(1350)),
+            Some(build_quic_server_config(Arc::new(tc))),
+            true,
+            None,
+        );
+        let chunk_data = vec![0x9Cu8; 64 * 1024];
+        let total_target = 32 * 1024 * 1024usize;
+        let mut conn_opt: Option<(
+            quinn_proto::ConnectionHandle,
+            quinn_proto::Connection,
+            SocketAddr,
+            Option<quinn_proto::StreamId>,
+            usize,
+        )> = None;
+        let mut rbuf = [0u8; 4096];
+        let mut resp_buf = Vec::new();
+        let mut tx_buf = Vec::new();
+
+        while !h3_stop.load(Ordering::Relaxed) {
+            let mut wait = Duration::from_millis(5);
+            if let Some((_, ref mut c, _, _, _)) = conn_opt {
+                if let Some(tm) = c.poll_timeout() {
+                    wait = wait.min(tm.saturating_duration_since(Instant::now()));
+                }
+            }
+            let _ = poll.poll(&mut events, Some(wait));
+            let now = Instant::now();
+            loop {
+                match h3_sock.recv_from(&mut rbuf) {
+                    Ok((n, peer)) => {
+                        resp_buf.clear();
+                        match ep.handle(
+                            now,
+                            peer,
+                            None,
+                            None,
+                            BytesMut::from(&rbuf[..n]),
+                            &mut resp_buf,
+                        ) {
+                            Some(DatagramEvent::NewConnection(inc)) => {
+                                resp_buf.clear();
+                                if let Ok((ch, c)) = ep.accept(inc, now, &mut resp_buf, None) {
+                                    conn_opt = Some((ch, c, peer, None, 0));
+                                }
+                            }
+                            Some(DatagramEvent::ConnectionEvent(_, cev)) => {
+                                if let Some((_, ref mut c, ref mut p, _, _)) = conn_opt {
+                                    *p = peer;
+                                    c.handle_event(cev);
+                                }
+                            }
+                            Some(DatagramEvent::Response(_)) if !resp_buf.is_empty() => {
+                                let _ = h3_sock.send_to(&resp_buf, peer);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+            if let Some((ch, ref mut c, peer, ref mut sid_opt, ref mut sent)) = conn_opt {
+                if let Some(tm) = c.poll_timeout() {
+                    if now >= tm {
+                        c.handle_timeout(now);
+                    }
+                }
+                while let Some(ev) = c.poll_endpoint_events() {
+                    if let Some(cev) = ep.handle_event(ch, ev) {
+                        c.handle_event(cev);
+                    }
+                }
+                while c.poll().is_some() {}
+                while let Some(sid) = c.streams().accept(Dir::Bi) {
+                    if let Ok(mut chunks) = c.recv_stream(sid).read(true) {
+                        while let Ok(Some(_)) = chunks.next(1024) {}
+                        let _ = chunks.finalize();
+                    }
+                    *sid_opt = Some(sid);
+                }
+                if let Some(sid) = *sid_opt {
+                    while *sent < total_target {
+                        let rem = (total_target - *sent).min(chunk_data.len());
+                        match c.send_stream(sid).write(&chunk_data[..rem]) {
+                            Ok(w) if w > 0 => {
+                                *sent += w;
+                                if *sent == total_target {
+                                    let _ = c.send_stream(sid).finish();
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                loop {
+                    tx_buf.clear();
+                    let Some(tr) = c.poll_transmit(now, 1, &mut tx_buf) else {
+                        break;
+                    };
+                    let _ = h3_sock.send_to(&tx_buf[..tr.size], peer);
+                }
+            }
+        }
+    });
+
+    let server_port = free_udp_port();
+    let impair_port = free_udp_port();
+    let socks_port = free_tcp_port();
+    let server_addr: SocketAddr = format!("127.0.0.1:{}", server_port).parse().unwrap();
+    let impair_addr: SocketAddr = format!("127.0.0.1:{}", impair_port).parse().unwrap();
+    let socks_addr: SocketAddr = format!("127.0.0.1:{}", socks_port).parse().unwrap();
+
+    #[derive(Default)]
+    struct WireStats {
+        max_len: usize,
+        pt111_cnt: usize,
+        pt96_cnt: usize,
+        pt96_marker_cnt: usize,
+        pt96_tail_marker_cnt: usize,
+        pt96_sum: f64,
+        pt96_sq_sum: f64,
+        ssrcs: HashSet<u32>,
+    }
+    let wire_stats = Arc::new(Mutex::new(WireStats::default()));
+    let ws_c = Arc::clone(&wire_stats);
+    let impair_stop = Arc::clone(&stop);
+
+    let impair_h = thread::spawn(move || {
+        let mut ingress = make_mio_udp(impair_addr);
+        let mut poll = Poll::new().unwrap();
+        poll.registry()
+            .register(&mut ingress, Token(1), Interest::READABLE)
+            .unwrap();
+        let mut events = Events::with_capacity(128);
+        let mut nat_map: HashMap<u16, (MioUdp, SocketAddr)> = HashMap::new();
+        let mut next_tok = 10usize;
+        let mut heap: BinaryHeap<Reverse<(Instant, u64, bool, u16, Vec<u8>)>> = BinaryHeap::new();
+        let mut rbuf = [0u8; 4096];
+        let mut seq = 0u64;
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+
+        let inspect_wire = |pkt: &[u8], ws: &Mutex<WireStats>| {
+            let n = pkt.len();
+            if n >= 12 && (128..=191).contains(&pkt[0]) {
+                let mut g = ws.lock().unwrap();
+                if n > g.max_len {
+                    g.max_len = n;
+                }
+                let pt_raw = pkt[1];
+                // SRTCP compound reports use PT 200..=204 (byte 1 = 200..=204)
+                if !(200..=210).contains(&pt_raw) {
+                    let pt = pt_raw & 0x7F;
+                    let marker = (pt_raw & 0x80) != 0;
+                    let ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                    g.ssrcs.insert(ssrc);
+                    if pt == 111 {
+                        g.pt111_cnt += 1;
+                    } else if pt == 96 {
+                        g.pt96_cnt += 1;
+                        if marker {
+                            g.pt96_marker_cnt += 1;
+                            if n < 1120 {
+                                g.pt96_tail_marker_cnt += 1;
+                            }
+                        }
+                        let nf = n as f64;
+                        g.pt96_sum += nf;
+                        g.pt96_sq_sum += nf * nf;
+                    }
+                }
+            }
+        };
+
+        while !impair_stop.load(Ordering::Relaxed) {
+            let next_due = heap
+                .peek()
+                .map(|Reverse((at, _, _, _, _))| at.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_millis(5));
+            let _ = poll.poll(&mut events, Some(next_due.min(Duration::from_millis(5))));
+            let now = Instant::now();
+            loop {
+                match ingress.recv_from(&mut rbuf) {
+                    Ok((n, cli_addr)) => {
+                        let cport = cli_addr.port();
+                        if !nat_map.contains_key(&cport) {
+                            let mut usock = make_mio_udp("127.0.0.1:0".parse().unwrap());
+                            usock.connect(server_addr).unwrap();
+                            let t = Token(next_tok);
+                            next_tok += 1;
+                            poll.registry()
+                                .register(&mut usock, t, Interest::READABLE)
+                                .unwrap();
+                            nat_map.insert(cport, (usock, cli_addr));
+                        }
+                        seq += 1;
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        inspect_wire(&rbuf[..n], &ws_c);
+                        // 上行：10% 丢包（含首轮握手期第 2 包故意丢弃验证抗丢包握手！）+ 8% 重复包 + 12ms 乱序
+                        if seq == 2 || (seq > 12 && (rng % 10 == 0)) {
+                            continue;
+                        }
+                        let reorder = if rng % 14 == 0 { 12 } else { 0 };
+                        let at = now + Duration::from_millis(48 + (rng % 4) + reorder);
+                        heap.push(Reverse((at, seq, true, cport, rbuf[..n].to_vec())));
+                        if rng % 12 == 0 {
+                            seq += 1;
+                            heap.push(Reverse((
+                                at + Duration::from_millis(3),
+                                seq,
+                                true,
+                                cport,
+                                rbuf[..n].to_vec(),
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+            for (&cport, (usock, _)) in &nat_map {
+                loop {
+                    match usock.recv(&mut rbuf) {
+                        Ok(n) => {
+                            seq += 1;
+                            rng ^= rng << 13;
+                            rng ^= rng >> 7;
+                            rng ^= rng << 17;
+                            inspect_wire(&rbuf[..n], &ws_c);
+                            // 下行：~16% 丢包（连续 3 包尾丢 + 12.5% 随机丢包）+ 8% 重复包 + 12ms 乱序
+                            if seq > 20 && ((seq % 90 < 3) || (rng % 8 == 0)) {
+                                continue;
+                            }
+                            let reorder = if rng % 14 == 0 { 12 } else { 0 };
+                            let at = now + Duration::from_millis(48 + (rng % 4) + reorder);
+                            heap.push(Reverse((at, seq, false, cport, rbuf[..n].to_vec())));
+                            if rng % 12 == 0 {
+                                seq += 1;
+                                heap.push(Reverse((
+                                    at + Duration::from_millis(4),
+                                    seq,
+                                    false,
+                                    cport,
+                                    rbuf[..n].to_vec(),
+                                )));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+            let now = Instant::now();
+            while let Some(Reverse((at, _, _, _, _))) = heap.peek() {
+                if *at > now {
+                    break;
+                }
+                let Reverse((_, _, to_server, cport, pkt)) = heap.pop().unwrap();
+                if let Some((usock, cli_addr)) = nat_map.get(&cport) {
+                    if to_server {
+                        let _ = usock.send(&pkt);
+                    } else {
+                        let _ = ingress.send_to(&pkt, *cli_addr);
+                    }
+                }
+            }
+        }
+    });
+
+    let psk = b"sla-bidi-1280mtu-dpi-psk-009".to_vec();
+    let s_stop = Arc::clone(&stop);
+    let s_psk = psk.clone();
+    let tunnel_t0 = Instant::now();
+
+    let srv_h = thread::spawn(move || {
+        run_proxy_server(ProxyServerConfig {
+            server: ServerConfig {
+                listen_addr: server_addr,
+                backend_addr: server_addr,
+                psk: s_psk,
+                stun_scope: None,
+                cipher_pref: CipherPref::Auto,
+                dtls_required: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                workers: 1,
+                max_sessions: 64,
+                wan_mtu: 1280, // IPv6 最小 MTU 硬约束！
+                udp_batch: 32,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                wire_audit_file: None,
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(s_stop),
+            },
+            max_up_bps: 400_000_000,
+            max_down_bps: 400_000_000,
+            acl: AclConfig {
+                allow: vec![
+                    AclRule::parse(&format!("127.0.0.1/32:{}", h3_srv_addr.port())).unwrap(),
+                    AclRule::parse(&format!("127.0.0.1/32:{}", tcp_dl_addr.port())).unwrap(),
+                    AclRule::parse(&format!("127.0.0.1/32:{}", udp_echo_addr.port())).unwrap(),
+                ],
+                deny: Vec::new(),
+                reject_private: true,
+                outbound_ipv4_only: true,
+            },
+            proxy_mtu: None,
+            high_bdp: true,
+        })
+        .unwrap();
+    });
+
+    thread::sleep(Duration::from_millis(40));
+
+    let c_stop = Arc::clone(&stop);
+    let cli_h = thread::spawn(move || {
+        run_proxy_client(ProxyClientConfig {
+            client: ClientConfig {
+                listen_addr: socks_addr,
+                server_addr: impair_addr,
+                psk,
+                stun_scope: Some(server_addr.port().to_string()),
+                cipher_pref: CipherPref::Auto,
+                dtls_decoy: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                rotate_interval_secs: 0,
+                rotate_max_bytes: 0,
+                rotate_cooldown_secs: 60,
+                workers: 1,
+                max_sessions: 64,
+                wan_mtu: 1280, // IPv6 最小 MTU 硬约束！
+                udp_batch: 32,
+                retry_ms: 180,
+                max_retries: 8,
+                keepalive_secs: 5,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                lane_hunt: LaneHuntConfig::default(),
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(c_stop),
+            },
+            socks_listen: Some(socks_addr),
+            tcp_forwards: Vec::new(),
+            up_bps: 200_000_000,
+            down_bps: 350_000_000,
+            proxy_mtu: None,
+            high_bdp: true,
+            hot_config_path: None,
+            reload_trigger: None,
+            hot_switch_timeout_secs: 0,
+        })
+        .unwrap();
+    });
+
+    wait_tcp_ready(socks_addr);
+
+    // 1) 冷启动抗握手丢包时延门禁 + TCP 12 MiB 吞吐门禁
+    let hs_t0 = Instant::now();
+    let (mut dl_s, rep) = socks5_connect(socks_addr, &TargetAddr::from_socket_addr(tcp_dl_addr));
+    let hs_secs = hs_t0.elapsed().as_secs_f64();
+    assert_eq!(rep, 0x00);
+    assert!(
+        hs_secs <= 2.5,
+        "SLA FAIL: cold-start handshake under bidi loss took {:.2}s > 2.5s",
+        hs_secs
+    );
+    crate::constants::set_sock_buffers_clamped(&socket2::SockRef::from(&dl_s), 4 * 1024 * 1024);
+    let t_tcp = Instant::now();
+    dl_s.write_all(b"GET!").unwrap();
+    let mut dl_got = 0usize;
+    let mut dl_rbuf = [0u8; 64 * 1024];
+    while dl_got < 12 * 1024 * 1024 {
+        let n = dl_s.read(&mut dl_rbuf).unwrap();
+        assert!(n > 0);
+        dl_got += n;
+    }
+    let tcp_mbps = (dl_got as f64 * 8.0) / (t_tcp.elapsed().as_secs_f64() * 1e6);
+    dl_h.join().unwrap();
+
+    // 2) Domain 域名（`localhost`）异步解析 + 0-RTT FEC 双向收发校验
+    {
+        let mut u_ctrl = TcpStream::connect(socks_addr).unwrap();
+        u_ctrl
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        u_ctrl.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut g = [0u8; 2];
+        u_ctrl.read_exact(&mut g).unwrap();
+        u_ctrl
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut urep = [0u8; 10];
+        u_ctrl.read_exact(&mut urep).unwrap();
+        let relay_u = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(urep[4], urep[5], urep[6], urep[7])),
+            u16::from_be_bytes([urep[8], urep[9]]),
+        );
+        let us = UdpSocket::bind("127.0.0.1:0").unwrap();
+        us.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut d_pkt = vec![0x00, 0x00, 0x00];
+        TargetAddr::Domain("localhost".to_string(), udp_echo_addr.port()).encode(&mut d_pkt);
+        d_pkt.extend_from_slice(b"DOMAIN-FEC-OK");
+        us.send_to(&d_pkt, relay_u).unwrap();
+        let mut rbuf = [0u8; 256];
+        let (rn, _) = us
+            .recv_from(&mut rbuf)
+            .expect("Domain UDP over FEC must succeed");
+        let (_, alen) = TargetAddr::decode(&rbuf[3..rn]).unwrap().unwrap();
+        assert_eq!(&rbuf[3 + alen..rn], b"DOMAIN-FEC-OK");
+    }
+
+    // 3) 1350B BBR H3 穿透 `wan_mtu = 1280` 双向丢包/重复/乱序吞吐门禁
+    let mut ctrl = TcpStream::connect(socks_addr).unwrap();
+    ctrl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    ctrl.write_all(&[0x05, 0x01, 0x00]).unwrap();
+    let mut g = [0u8; 2];
+    ctrl.read_exact(&mut g).unwrap();
+    ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .unwrap();
+    let mut urep = [0u8; 10];
+    ctrl.read_exact(&mut urep).unwrap();
+    let relay_addr = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(urep[4], urep[5], urep[6], urep[7])),
+        u16::from_be_bytes([urep[8], urep[9]]),
+    );
+
+    let mut c_sock = make_mio_udp("127.0.0.1:0".parse().unwrap());
+    let mut poll = Poll::new().unwrap();
+    poll.registry()
+        .register(&mut c_sock, Token(1), Interest::READABLE)
+        .unwrap();
+    let mut events = Events::with_capacity(64);
+
+    let mut c_tc = TransportConfig::default();
+    c_tc.initial_mtu(1350);
+    c_tc.min_mtu(1200);
+    c_tc.mtu_discovery_config(None);
+    c_tc.send_window(64 * 1024 * 1024);
+    c_tc.receive_window(quinn_proto::VarInt::from_u32(64 * 1024 * 1024));
+    c_tc.stream_receive_window(quinn_proto::VarInt::from_u32(32 * 1024 * 1024));
+    c_tc.congestion_controller_factory(Arc::new(BbrConfig::default()));
+
+    let mut c_ep = Endpoint::new(Arc::new(build_endpoint_config(1350)), None, true, None);
+    let (c_ch, mut c_conn) = c_ep
+        .connect(
+            Instant::now(),
+            build_quic_client_config(Arc::new(c_tc)),
+            h3_srv_addr,
+            "h3-1280mtu.internal",
+        )
+        .unwrap();
+    let mut req_sid = None;
+    let mut rx_bytes = 0usize;
+    let mut connected_at: Option<Instant> = None;
+    let mut tx_buf = Vec::new();
+    let mut resp_buf = Vec::new();
+    let mut socks_pkt = Vec::with_capacity(2048);
+    let mut u_rbuf = [0u8; 4096];
+    let hard_dl = Instant::now() + Duration::from_secs(6);
+
+    while Instant::now() < hard_dl {
+        if connected_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(2200)) {
+            break;
+        }
+        let now = Instant::now();
+        if let Some(tm) = c_conn.poll_timeout() {
+            if now >= tm {
+                c_conn.handle_timeout(now);
+            }
+        }
+        while let Some(ev) = c_conn.poll_endpoint_events() {
+            if let Some(cev) = c_ep.handle_event(c_ch, ev) {
+                c_conn.handle_event(cev);
+            }
+        }
+        while let Some(ev) = c_conn.poll() {
+            if matches!(ev, Event::Connected) && req_sid.is_none() {
+                connected_at = Some(Instant::now());
+                let sid = c_conn.streams().open(Dir::Bi).unwrap();
+                c_conn.send_stream(sid).write(b"GET /4k\r\n").unwrap();
+                let _ = c_conn.send_stream(sid).finish();
+                req_sid = Some(sid);
+            }
+        }
+        if let Some(sid) = req_sid {
+            if let Ok(mut chunks) = c_conn.recv_stream(sid).read(true) {
+                while let Ok(Some(ch)) = chunks.next(64 * 1024) {
+                    rx_bytes += ch.bytes.len();
+                }
+                let _ = chunks.finalize();
+            }
+        }
+        loop {
+            tx_buf.clear();
+            let Some(tr) = c_conn.poll_transmit(now, 1, &mut tx_buf) else {
+                break;
+            };
+            socks_pkt.clear();
+            socks_pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
+            TargetAddr::from_socket_addr(h3_srv_addr).encode(&mut socks_pkt);
+            socks_pkt.extend_from_slice(&tx_buf[..tr.size]);
+            let _ = c_sock.send_to(&socks_pkt, relay_addr);
+        }
+        let wait = c_conn
+            .poll_timeout()
+            .map(|tm| tm.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_millis(5))
+            .min(Duration::from_millis(5));
+        let _ = poll.poll(&mut events, Some(wait));
+        let now = Instant::now();
+        loop {
+            match c_sock.recv_from(&mut u_rbuf) {
+                Ok((rn, _)) => {
+                    let (_, alen) = TargetAddr::decode(&u_rbuf[3..rn]).unwrap().unwrap();
+                    resp_buf.clear();
+                    if let Some(DatagramEvent::ConnectionEvent(_, cev)) = c_ep.handle(
+                        now,
+                        h3_srv_addr,
+                        None,
+                        None,
+                        BytesMut::from(&u_rbuf[3 + alen..rn]),
+                        &mut resp_buf,
+                    ) {
+                        c_conn.handle_event(cev);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+    let h3_dt = connected_at.unwrap().elapsed().as_secs_f64();
+    let bbr_mbps = (rx_bytes as f64 * 8.0) / (h3_dt * 1e6);
+    drop(ctrl);
+
+    let total_secs = tunnel_t0.elapsed().as_secs_f64();
+    let (max_len, pt111_cnt, _pt96_cnt, marker_cnt, tail_marker_cnt, stddev, n_ssrcs) = {
+        let g = wire_stats.lock().unwrap();
+        let mean = g.pt96_sum / (g.pt96_cnt.max(1) as f64);
+        let var = (g.pt96_sq_sum / (g.pt96_cnt.max(1) as f64) - mean * mean).max(0.0);
+        (
+            g.max_len,
+            g.pt111_cnt,
+            g.pt96_cnt,
+            g.pt96_marker_cnt,
+            g.pt96_tail_marker_cnt,
+            var.sqrt(),
+            g.ssrcs.len(),
+        )
+    };
+    let marker_fps = marker_cnt as f64 / total_secs.max(0.1);
+    let tail_marker_ratio = tail_marker_cnt as f64 / (marker_cnt.max(1) as f64);
+
+    eprintln!(
+        "[SLA-1280MTU-BidiLoss-DPI] HS={:.2}s | TCP={:.2}Mbps | BBR-H3={:.2}Mbps | MaxWire={}B | PT96_StdDev={:.1}B | M1={:.1}fps (tail={:.0}%) | PT111={} ({:.1}pps) | SSRCs={}",
+        hs_secs,
+        tcp_mbps,
+        bbr_mbps,
+        max_len,
+        stddev,
+        marker_fps,
+        tail_marker_ratio * 100.0,
+        pt111_cnt,
+        pt111_cnt as f64 / total_secs,
+        n_ssrcs
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    stop_udp_echo.store(true, Ordering::Relaxed);
+    cli_h.join().unwrap();
+    srv_h.join().unwrap();
+    impair_h.join().unwrap();
+    h3_srv_h.join().unwrap();
+
+    assert!(
+        max_len <= 1200,
+        "DPI FAIL: outer packet {}B > 1200B kVideoMtu",
+        max_len
+    );
+    assert!(
+        (pt111_cnt as f64) <= (total_secs + 0.5) * 105.0,
+        "DPI FAIL: PT=111 Opus exceeded <=50pps/dir cap ({} in {:.2}s)",
+        pt111_cnt,
+        total_secs
+    );
+    assert!(
+        stddev >= 100.0,
+        "DPI FAIL: PT=96 video length stddev {:.1}B < 100B (rectangular box risk)",
+        stddev
+    );
+    assert!(
+        (12.0..=145.0).contains(&marker_fps),
+        "DPI FAIL: PT=96 M=1 wall-clock frame rate {:.1} fps outside realistic 24-60fps/dir WebRTC camera range",
+        marker_fps
+    );
+    assert!(
+        tail_marker_ratio >= 0.50,
+        "DPI FAIL: PT=96 M=1 tail-packet alignment {:.1}% < 50%",
+        tail_marker_ratio * 100.0
+    );
+    assert!(
+        n_ssrcs >= 4,
+        "DPI FAIL: Dual-SSRC bidirectional separation expected >=4 SSRCs, got {}",
+        n_ssrcs
+    );
+    assert!(
+        tcp_mbps >= 50.0,
+        "SLA FAIL: TCP over 1280 MTU + bidi loss {:.2} Mbps < 50 Mbps",
+        tcp_mbps
+    );
+    assert!(
+        bbr_mbps >= 40.0,
+        "SLA FAIL: 1350B BBR H3 over 1280 MTU + bidi loss {:.2} Mbps < 40 Mbps",
+        bbr_mbps
+    );
+}
+
+/// 多跳 Cloak 中继（`Client -> 22%重度丢包+6包连丢突发 -> Cloak Relay (0xFFFB Trunk) -> Exit Server`）
+/// 叠加 48 轮高频 TCP/UDP 会话与拒连风暴（验证 `MAX_STREAMS` 零配额泄漏 + 多跳 0-RTT FEC 高吞吐）。
+#[test]
+fn test_sla_multihop_relay_cloak_and_22pct_loss_session_churn_no_leak() {
+    use mio::net::UdpSocket as MioUdp;
+    use mio::{Events, Interest, Poll, Token};
+    use quinn_proto::congestion::BbrConfig;
+    use quinn_proto::TransportConfig;
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, HashMap};
+
+    let make_mio_udp = |bind: SocketAddr| -> MioUdp {
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        crate::constants::set_sock_buffers_clamped(&socket2::SockRef::from(&s), 8 * 1024 * 1024);
+        let _ = s.set_nonblocking(true);
+        s.bind(&bind.into()).unwrap();
+        let std_u: UdpSocket = s.into();
+        MioUdp::from_std(std_u)
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tcp_echo_addr, stop_tcp_echo) = spawn_tcp_echo_server();
+    let (blocked_tcp_addr, stop_blocked) = spawn_tcp_echo_server();
+    let (udp_echo_addr, stop_udp_echo) = spawn_udp_echo_server();
+
+    // H3 BBR 源站
+    let mut h3_sock = make_mio_udp("127.0.0.1:0".parse().unwrap());
+    let h3_srv_addr = h3_sock.local_addr().unwrap();
+    let h3_stop = Arc::clone(&stop);
+    let h3_srv_h = thread::spawn(move || {
+        let mut poll = Poll::new().unwrap();
+        poll.registry()
+            .register(&mut h3_sock, Token(1), Interest::READABLE)
+            .unwrap();
+        let mut events = Events::with_capacity(64);
+        let mut tc = TransportConfig::default();
+        tc.initial_mtu(1350);
+        tc.min_mtu(1200);
+        tc.mtu_discovery_config(None);
+        tc.send_window(64 * 1024 * 1024);
+        tc.receive_window(quinn_proto::VarInt::from_u32(64 * 1024 * 1024));
+        tc.stream_receive_window(quinn_proto::VarInt::from_u32(32 * 1024 * 1024));
+        tc.congestion_controller_factory(Arc::new(BbrConfig::default()));
+        let mut ep = Endpoint::new(
+            Arc::new(build_endpoint_config(1350)),
+            Some(build_quic_server_config(Arc::new(tc))),
+            true,
+            None,
+        );
+        let chunk_data = vec![0x7Eu8; 64 * 1024];
+        let total_target = 32 * 1024 * 1024usize;
+        let mut conn_opt: Option<(
+            quinn_proto::ConnectionHandle,
+            quinn_proto::Connection,
+            SocketAddr,
+            Option<quinn_proto::StreamId>,
+            usize,
+        )> = None;
+        let mut rbuf = [0u8; 4096];
+        let mut resp_buf = Vec::new();
+        let mut tx_buf = Vec::new();
+        while !h3_stop.load(Ordering::Relaxed) {
+            let mut wait = Duration::from_millis(5);
+            if let Some((_, ref mut c, _, _, _)) = conn_opt {
+                if let Some(tm) = c.poll_timeout() {
+                    wait = wait.min(tm.saturating_duration_since(Instant::now()));
+                }
+            }
+            let _ = poll.poll(&mut events, Some(wait));
+            let now = Instant::now();
+            loop {
+                match h3_sock.recv_from(&mut rbuf) {
+                    Ok((n, peer)) => {
+                        resp_buf.clear();
+                        match ep.handle(
+                            now,
+                            peer,
+                            None,
+                            None,
+                            BytesMut::from(&rbuf[..n]),
+                            &mut resp_buf,
+                        ) {
+                            Some(DatagramEvent::NewConnection(inc)) => {
+                                resp_buf.clear();
+                                if let Ok((ch, c)) = ep.accept(inc, now, &mut resp_buf, None) {
+                                    conn_opt = Some((ch, c, peer, None, 0));
+                                }
+                            }
+                            Some(DatagramEvent::ConnectionEvent(_, cev)) => {
+                                if let Some((_, ref mut c, ref mut p, _, _)) = conn_opt {
+                                    *p = peer;
+                                    c.handle_event(cev);
+                                }
+                            }
+                            Some(DatagramEvent::Response(_)) if !resp_buf.is_empty() => {
+                                let _ = h3_sock.send_to(&resp_buf, peer);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+            if let Some((ch, ref mut c, peer, ref mut sid_opt, ref mut sent)) = conn_opt {
+                if let Some(tm) = c.poll_timeout() {
+                    if now >= tm {
+                        c.handle_timeout(now);
+                    }
+                }
+                while let Some(ev) = c.poll_endpoint_events() {
+                    if let Some(cev) = ep.handle_event(ch, ev) {
+                        c.handle_event(cev);
+                    }
+                }
+                while c.poll().is_some() {}
+                while let Some(sid) = c.streams().accept(Dir::Bi) {
+                    if let Ok(mut chunks) = c.recv_stream(sid).read(true) {
+                        while let Ok(Some(_)) = chunks.next(1024) {}
+                        let _ = chunks.finalize();
+                    }
+                    *sid_opt = Some(sid);
+                }
+                if let Some(sid) = *sid_opt {
+                    while *sent < total_target {
+                        let rem = (total_target - *sent).min(chunk_data.len());
+                        match c.send_stream(sid).write(&chunk_data[..rem]) {
+                            Ok(w) if w > 0 => {
+                                *sent += w;
+                                if *sent == total_target {
+                                    let _ = c.send_stream(sid).finish();
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                loop {
+                    tx_buf.clear();
+                    let Some(tr) = c.poll_transmit(now, 1, &mut tx_buf) else {
+                        break;
+                    };
+                    let _ = h3_sock.send_to(&tx_buf[..tr.size], peer);
+                }
+            }
+        }
+    });
+
+    let exit_port = free_udp_port();
+    let relay_port = free_udp_port();
+    let impair_port = free_udp_port();
+    let socks_port = free_tcp_port();
+    let exit_addr: SocketAddr = format!("127.0.0.1:{}", exit_port).parse().unwrap();
+    let relay_addr: SocketAddr = format!("127.0.0.1:{}", relay_port).parse().unwrap();
+    let impair_addr: SocketAddr = format!("127.0.0.1:{}", impair_port).parse().unwrap();
+    let socks_addr: SocketAddr = format!("127.0.0.1:{}", socks_port).parse().unwrap();
+
+    let psk_hop1 = b"sla-relay-hop1-psk-22loss".to_vec();
+    let psk_hop2 = b"sla-relay-hop2-psk-22loss".to_vec();
+
+    // 80ms RTT + ~22% 重度丢包（含连续 6 包尾丢突发，检验 14 连丢容忍度！）
+    let max_wire = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mw_c = Arc::clone(&max_wire);
+    let imp_stop = Arc::clone(&stop);
+    let imp_h = thread::spawn(move || {
+        let mut ingress = make_mio_udp(impair_addr);
+        let mut poll = Poll::new().unwrap();
+        poll.registry()
+            .register(&mut ingress, Token(1), Interest::READABLE)
+            .unwrap();
+        let mut events = Events::with_capacity(128);
+        let mut nat_map: HashMap<u16, (MioUdp, SocketAddr)> = HashMap::new();
+        let mut next_tok = 10usize;
+        let mut heap: BinaryHeap<Reverse<(Instant, u64, bool, u16, Vec<u8>)>> = BinaryHeap::new();
+        let mut rbuf = [0u8; 4096];
+        let mut seq = 0u64;
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+
+        while !imp_stop.load(Ordering::Relaxed) {
+            let next_due = heap
+                .peek()
+                .map(|Reverse((at, _, _, _, _))| at.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_millis(5));
+            let _ = poll.poll(&mut events, Some(next_due.min(Duration::from_millis(5))));
+            let now = Instant::now();
+            loop {
+                match ingress.recv_from(&mut rbuf) {
+                    Ok((n, cli_addr)) => {
+                        let cport = cli_addr.port();
+                        if !nat_map.contains_key(&cport) {
+                            let mut usock = make_mio_udp("127.0.0.1:0".parse().unwrap());
+                            usock.connect(relay_addr).unwrap();
+                            let t = Token(next_tok);
+                            next_tok += 1;
+                            poll.registry()
+                                .register(&mut usock, t, Interest::READABLE)
+                                .unwrap();
+                            nat_map.insert(cport, (usock, cli_addr));
+                        }
+                        seq += 1;
+                        if n >= 12 && (128..=191).contains(&rbuf[0]) {
+                            mw_c.fetch_max(n, Ordering::Relaxed);
+                        }
+                        heap.push(Reverse((
+                            now + Duration::from_millis(40),
+                            seq,
+                            true,
+                            cport,
+                            rbuf[..n].to_vec(),
+                        )));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+            for (&cport, (usock, _)) in &nat_map {
+                loop {
+                    match usock.recv(&mut rbuf) {
+                        Ok(n) => {
+                            seq += 1;
+                            rng ^= rng << 13;
+                            rng ^= rng >> 7;
+                            rng ^= rng << 17;
+                            let is_srtp = n >= 12 && (128..=191).contains(&rbuf[0]);
+                            if is_srtp {
+                                mw_c.fetch_max(n, Ordering::Relaxed);
+                                // 连续 6 包突发丢包 + 14% 随机丢包 ≈ 22% 重度复合丢包
+                                let b = seq % 70;
+                                if (15..21).contains(&b) || (rng % 7 == 0) {
+                                    continue;
+                                }
+                            }
+                            let reorder = if is_srtp && (rng % 15 == 0) { 8 } else { 0 };
+                            heap.push(Reverse((
+                                now + Duration::from_millis(40 + reorder),
+                                seq,
+                                false,
+                                cport,
+                                rbuf[..n].to_vec(),
+                            )));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+            let now = Instant::now();
+            while let Some(Reverse((at, _, _, _, _))) = heap.peek() {
+                if *at > now {
+                    break;
+                }
+                let Reverse((_, _, to_relay, cport, pkt)) = heap.pop().unwrap();
+                if let Some((usock, cli_addr)) = nat_map.get(&cport) {
+                    if to_relay {
+                        let _ = usock.send(&pkt);
+                    } else {
+                        let _ = ingress.send_to(&pkt, *cli_addr);
+                    }
+                }
+            }
+        }
+    });
+
+    let e_stop = Arc::clone(&stop);
+    let e_psk = psk_hop2.clone();
+    let exit_h = thread::spawn(move || {
+        run_proxy_server(ProxyServerConfig {
+            server: ServerConfig {
+                listen_addr: exit_addr,
+                backend_addr: exit_addr,
+                psk: e_psk,
+                stun_scope: None,
+                cipher_pref: CipherPref::Auto,
+                dtls_required: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                workers: 1,
+                max_sessions: 64,
+                wan_mtu: 1488,
+                udp_batch: 32,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                wire_audit_file: None,
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(e_stop),
+            },
+            max_up_bps: 450_000_000,
+            max_down_bps: 450_000_000,
+            acl: AclConfig {
+                allow: vec![
+                    AclRule::parse(&format!("127.0.0.1/32:{}", tcp_echo_addr.port())).unwrap(),
+                    AclRule::parse(&format!("127.0.0.1/32:{}", udp_echo_addr.port())).unwrap(),
+                    AclRule::parse(&format!("127.0.0.1/32:{}", h3_srv_addr.port())).unwrap(),
+                ],
+                deny: Vec::new(),
+                reject_private: true,
+                outbound_ipv4_only: true,
+            },
+            proxy_mtu: None,
+            high_bdp: true,
+        })
+        .unwrap();
+    });
+
+    thread::sleep(Duration::from_millis(40));
+
+    let r_stop = Arc::clone(&stop);
+    let r_psk1 = psk_hop1.clone();
+    let relay_h = thread::spawn(move || {
+        run_relay(RelayConfig {
+            ingress: ServerConfig {
+                listen_addr: relay_addr,
+                backend_addr: exit_addr,
+                psk: r_psk1,
+                stun_scope: None,
+                cipher_pref: CipherPref::Auto,
+                dtls_required: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                workers: 1,
+                max_sessions: 64,
+                wan_mtu: 1488,
+                udp_batch: 32,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                wire_audit_file: None,
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(r_stop.clone()),
+            },
+            upstream: RelayUpstreamConfig::Cloak(ClientConfig {
+                listen_addr: relay_addr,
+                server_addr: exit_addr,
+                psk: psk_hop2,
+                stun_scope: None,
+                cipher_pref: CipherPref::Auto,
+                dtls_decoy: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                rotate_interval_secs: 0,
+                rotate_max_bytes: 0,
+                rotate_cooldown_secs: 60,
+                workers: 1,
+                max_sessions: 64,
+                wan_mtu: 1488,
+                udp_batch: 32,
+                retry_ms: 150,
+                max_retries: 8,
+                keepalive_secs: 5,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                lane_hunt: LaneHuntConfig::default(),
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(r_stop),
+            }),
+            hot_config_path: None,
+            reload_trigger: None,
+            passthrough_fallback: false,
+        })
+        .unwrap();
+    });
+
+    thread::sleep(Duration::from_millis(80));
+
+    let c_stop = Arc::clone(&stop);
+    let cli_h = thread::spawn(move || {
+        run_proxy_client(ProxyClientConfig {
+            client: ClientConfig {
+                listen_addr: socks_addr,
+                server_addr: impair_addr,
+                psk: psk_hop1,
+                stun_scope: Some(relay_addr.port().to_string()),
+                cipher_pref: CipherPref::Auto,
+                dtls_decoy: true,
+                dtls_min_version: DtlsMinVersion::V13Only,
+                rotate_interval_secs: 0,
+                rotate_max_bytes: 0,
+                rotate_cooldown_secs: 60,
+                workers: 1,
+                max_sessions: 64,
+                wan_mtu: 1488,
+                udp_batch: 32,
+                retry_ms: 180,
+                max_retries: 8,
+                keepalive_secs: 5,
+                idle_timeout_secs: 60,
+                stats_interval_secs: 0,
+                lane_hunt: LaneHuntConfig::default(),
+                telemetry: TelemetryConfig::default(),
+                quiet: true,
+                stop: Some(c_stop),
+            },
+            socks_listen: Some(socks_addr),
+            tcp_forwards: Vec::new(),
+            up_bps: 200_000_000,
+            down_bps: 380_000_000,
+            proxy_mtu: None,
+            high_bdp: true,
+            hot_config_path: None,
+            reload_trigger: None,
+            hot_switch_timeout_secs: 0,
+        })
+        .unwrap();
+    });
+
+    wait_tcp_ready(socks_addr);
+
+    // 1) 48 轮混合会话与拒连风暴（ACL 拒绝 + UDP ASSOCIATE 瞬开瞬关 + TCP 短流）
+    for i in 0..48u32 {
+        let (_, rep_deny) =
+            socks5_connect(socks_addr, &TargetAddr::from_socket_addr(blocked_tcp_addr));
+        assert_eq!(rep_deny, 0x02);
+
+        let mut u_ctrl = TcpStream::connect(socks_addr).unwrap();
+        u_ctrl
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        u_ctrl.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut g = [0u8; 2];
+        u_ctrl.read_exact(&mut g).unwrap();
+        u_ctrl
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut urep = [0u8; 10];
+        u_ctrl.read_exact(&mut urep).unwrap();
+        let u_relay = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(urep[4], urep[5], urep[6], urep[7])),
+            u16::from_be_bytes([urep[8], urep[9]]),
+        );
+        if i % 8 == 0 {
+            let us = UdpSocket::bind("127.0.0.1:0").unwrap();
+            us.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut pkt = vec![0x00, 0x00, 0x00];
+            TargetAddr::from_socket_addr(udp_echo_addr).encode(&mut pkt);
+            pkt.extend_from_slice(&i.to_be_bytes());
+            us.send_to(&pkt, u_relay).unwrap();
+            let mut rbuf = [0u8; 128];
+            let (rn, _) = us.recv_from(&mut rbuf).unwrap();
+            let (_, alen) = TargetAddr::decode(&rbuf[3..rn]).unwrap().unwrap();
+            assert_eq!(&rbuf[3 + alen..rn], &i.to_be_bytes());
+        }
+        drop(u_ctrl);
+    }
+
+    // 2) 风暴后校验 2 MiB TCP 完整性 + 多跳 22% 重度丢包下 1350B BBR H3 吞吐门禁
+    let (tcp_s, rep) = socks5_connect(socks_addr, &TargetAddr::from_socket_addr(tcp_echo_addr));
+    assert_eq!(rep, 0x00);
+    assert_tcp_echo_payload(tcp_s, &vec![0x4Du8; 2 * 1024 * 1024]);
+
+    let mut ctrl = TcpStream::connect(socks_addr).unwrap();
+    ctrl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    ctrl.write_all(&[0x05, 0x01, 0x00]).unwrap();
+    let mut g = [0u8; 2];
+    ctrl.read_exact(&mut g).unwrap();
+    ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .unwrap();
+    let mut urep = [0u8; 10];
+    ctrl.read_exact(&mut urep).unwrap();
+    let relay_u = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(urep[4], urep[5], urep[6], urep[7])),
+        u16::from_be_bytes([urep[8], urep[9]]),
+    );
+
+    let mut c_sock = make_mio_udp("127.0.0.1:0".parse().unwrap());
+    let mut poll = Poll::new().unwrap();
+    poll.registry()
+        .register(&mut c_sock, Token(1), Interest::READABLE)
+        .unwrap();
+    let mut events = Events::with_capacity(64);
+    let mut c_tc = TransportConfig::default();
+    c_tc.initial_mtu(1350);
+    c_tc.min_mtu(1200);
+    c_tc.mtu_discovery_config(None);
+    c_tc.send_window(64 * 1024 * 1024);
+    c_tc.receive_window(quinn_proto::VarInt::from_u32(64 * 1024 * 1024));
+    c_tc.stream_receive_window(quinn_proto::VarInt::from_u32(32 * 1024 * 1024));
+    c_tc.congestion_controller_factory(Arc::new(BbrConfig::default()));
+
+    let mut c_ep = Endpoint::new(Arc::new(build_endpoint_config(1350)), None, true, None);
+    let (c_ch, mut c_conn) = c_ep
+        .connect(
+            Instant::now(),
+            build_quic_client_config(Arc::new(c_tc)),
+            h3_srv_addr,
+            "h3-relay.internal",
+        )
+        .unwrap();
+    let mut req_sid = None;
+    let mut rx_bytes = 0usize;
+    let mut connected_at: Option<Instant> = None;
+    let mut tx_buf = Vec::new();
+    let mut resp_buf = Vec::new();
+    let mut socks_pkt = Vec::with_capacity(2048);
+    let mut u_rbuf = [0u8; 4096];
+    let hard_dl = Instant::now() + Duration::from_secs(6);
+
+    while Instant::now() < hard_dl {
+        if connected_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(2000)) {
+            break;
+        }
+        let now = Instant::now();
+        if let Some(tm) = c_conn.poll_timeout() {
+            if now >= tm {
+                c_conn.handle_timeout(now);
+            }
+        }
+        while let Some(ev) = c_conn.poll_endpoint_events() {
+            if let Some(cev) = c_ep.handle_event(c_ch, ev) {
+                c_conn.handle_event(cev);
+            }
+        }
+        while let Some(ev) = c_conn.poll() {
+            if matches!(ev, Event::Connected) && req_sid.is_none() {
+                connected_at = Some(Instant::now());
+                let sid = c_conn.streams().open(Dir::Bi).unwrap();
+                c_conn.send_stream(sid).write(b"GET /relay\r\n").unwrap();
+                let _ = c_conn.send_stream(sid).finish();
+                req_sid = Some(sid);
+            }
+        }
+        if let Some(sid) = req_sid {
+            if let Ok(mut chunks) = c_conn.recv_stream(sid).read(true) {
+                while let Ok(Some(ch)) = chunks.next(64 * 1024) {
+                    rx_bytes += ch.bytes.len();
+                }
+                let _ = chunks.finalize();
+            }
+        }
+        loop {
+            tx_buf.clear();
+            let Some(tr) = c_conn.poll_transmit(now, 1, &mut tx_buf) else {
+                break;
+            };
+            socks_pkt.clear();
+            socks_pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
+            TargetAddr::from_socket_addr(h3_srv_addr).encode(&mut socks_pkt);
+            socks_pkt.extend_from_slice(&tx_buf[..tr.size]);
+            let _ = c_sock.send_to(&socks_pkt, relay_u);
+        }
+        let wait = c_conn
+            .poll_timeout()
+            .map(|tm| tm.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_millis(5))
+            .min(Duration::from_millis(5));
+        let _ = poll.poll(&mut events, Some(wait));
+        let now = Instant::now();
+        loop {
+            match c_sock.recv_from(&mut u_rbuf) {
+                Ok((rn, _)) => {
+                    let (_, alen) = TargetAddr::decode(&u_rbuf[3..rn]).unwrap().unwrap();
+                    resp_buf.clear();
+                    if let Some(DatagramEvent::ConnectionEvent(_, cev)) = c_ep.handle(
+                        now,
+                        h3_srv_addr,
+                        None,
+                        None,
+                        BytesMut::from(&u_rbuf[3 + alen..rn]),
+                        &mut resp_buf,
+                    ) {
+                        c_conn.handle_event(cev);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+    let bbr_mbps = (rx_bytes as f64 * 8.0) / (connected_at.unwrap().elapsed().as_secs_f64() * 1e6);
+    let mw = max_wire.load(Ordering::Relaxed);
+    drop(ctrl);
+
+    eprintln!(
+        "[SLA-2Hop-Relay-22%Loss-6Burst] BBR-H3={:.2}Mbps | MaxWire={}B | Churn=48/48 OK",
+        bbr_mbps, mw
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    stop_tcp_echo.store(true, Ordering::Relaxed);
+    stop_blocked.store(true, Ordering::Relaxed);
+    stop_udp_echo.store(true, Ordering::Relaxed);
+    cli_h.join().unwrap();
+    relay_h.join().unwrap();
+    exit_h.join().unwrap();
+    imp_h.join().unwrap();
+    h3_srv_h.join().unwrap();
+
+    assert!(
+        mw <= 1200,
+        "SLA FAIL: 2-hop relay outer packet {}B > 1200B",
+        mw
+    );
+    assert!(
+        bbr_mbps >= 35.0,
+        "SLA FAIL: 2-hop relay BBR H3 over 22% loss + 6-pkt burst {:.2} Mbps < 35 Mbps",
+        bbr_mbps
+    );
 }

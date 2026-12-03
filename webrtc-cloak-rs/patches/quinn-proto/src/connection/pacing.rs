@@ -136,13 +136,9 @@ fn optimal_capacity(smoothed_rtt: Duration, window: u64, mtu: u16) -> u64 {
     capacity.clamp(MIN_BURST_SIZE * mtu as u64, MAX_BURST_SIZE * mtu as u64)
 }
 
-/// The burst interval
-///
-/// The capacity will we refilled in 4/5 of that time.
-/// 2ms is chosen here since framework timers might have 1ms precision.
-/// If kernel-level pacing is supported later a higher time here might be
-/// more applicable.
-const BURST_INTERVAL_NANOS: u128 = 2_000_000; // 2ms
+/// The burst interval (5ms, matching Chromium libwebrtc PacingController::kDefaultBurstInterval
+/// and absorbing 1-3ms kqueue / 1-vCPU KVM steal scheduling jitter without dropping Brutal tokens).
+const BURST_INTERVAL_NANOS: u128 = 5_000_000; // 5ms
 
 /// Allows some usage of GSO, and doesn't slow down the handshake.
 const MIN_BURST_SIZE: u64 = 10;
@@ -218,7 +214,8 @@ mod tests {
         pacer.delay(rtt, mtu as u64, mtu, window * 2, now);
         assert_eq!(
             pacer.capacity,
-            (2 * window as u128 * BURST_INTERVAL_NANOS / rtt.as_nanos()) as u64
+            ((2 * window as u128 * BURST_INTERVAL_NANOS / rtt.as_nanos()) as u64)
+                .min(MAX_BURST_SIZE * mtu as u64)
         );
         assert_eq!(pacer.tokens, initial_tokens);
 

@@ -15,7 +15,7 @@ use thiserror::Error;
 use tracing::{debug, error, trace, trace_span, warn};
 
 use crate::{
-    Dir, Duration, EndpointConfig, Frame, INITIAL_MTU, Instant, MAX_CID_SIZE, MAX_STREAM_COUNT,
+    Dir, Duration, EndpointConfig, Frame, Instant, MAX_CID_SIZE, MAX_STREAM_COUNT,
     MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit, TransportError,
     TransportErrorCode, VarInt,
     cid_generator::ConnectionIdGenerator,
@@ -473,20 +473,9 @@ impl Connection {
         // Position in `buf` of the first byte of the current UDP datagram. When coalescing QUIC
         // packets, this can be earlier than the start of the current QUIC packet.
         let mut datagram_start = 0;
-        // Rolling-upgrade safety: if an Initial packet ever hits PTO (`pto_count > 0`) against an
-        // un-upgraded peer enforcing legacy 1200B MIN_INITIAL_SIZE, widen that PTO Initial to 1200B.
-        let legacy_init_pto = self.pto_count > 0 && self.spaces[SpaceId::Initial].crypto.is_some();
-        let mut segment_size = if legacy_init_pto {
-            usize::from(self.path.current_mtu()).max(usize::from(INITIAL_MTU))
-        } else {
-            usize::from(self.path.current_mtu())
-        };
+        let mut segment_size = usize::from(self.path.current_mtu());
         // The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
-        let min_mtu = if legacy_init_pto {
-            INITIAL_MTU
-        } else {
-            Ord::min(self.config.min_mtu, self.path.current_mtu())
-        };
+        let min_mtu = Ord::min(self.config.min_mtu, self.path.current_mtu());
 
         if let Some(challenge) = self.send_path_challenge(now, buf) {
             return Some(challenge);
@@ -3361,13 +3350,16 @@ impl Connection {
         // DATAGRAM
         let mut sent_datagrams = false;
         while buf.len() + Datagram::SIZE_BOUND < max_size && space_id == SpaceId::Data {
-            match self.datagrams.write(buf, max_size) {
-                true => {
+            match self.datagrams.write(buf, max_size, sent_datagrams) {
+                Some(solo_fec) => {
                     sent_datagrams = true;
                     sent.non_retransmits = true;
                     self.stats.frame_tx.datagram += 1;
+                    if solo_fec {
+                        break;
+                    }
                 }
-                false => break,
+                None => break,
             }
         }
         if self.datagrams.send_blocked && sent_datagrams {
@@ -3485,11 +3477,24 @@ impl Connection {
         );
 
         let no_acks_len = buf.len();
-        frame::Ack::encode(delay as _, space.pending_acks.ranges(), ecn, buf);
-        if buf.len() > max_size {
-            // The ACK frame is too large. Remove it.
-            buf.truncate(no_acks_len);
-            return;
+        if space.pending_acks.ranges().len() <= 64 {
+            frame::Ack::encode(delay as _, space.pending_acks.ranges(), ecn, buf);
+            if buf.len() > max_size {
+                buf.truncate(no_acks_len);
+                return;
+            }
+        } else {
+            let avail = max_size.saturating_sub(no_acks_len);
+            if !frame::Ack::encode_bounded(
+                delay as _,
+                space.pending_acks.ranges(),
+                ecn,
+                buf,
+                avail,
+            ) {
+                buf.truncate(no_acks_len);
+                return;
+            }
         }
         sent.largest_acked = space.pending_acks.ranges().max();
         stats.frame_tx.acks += 1;

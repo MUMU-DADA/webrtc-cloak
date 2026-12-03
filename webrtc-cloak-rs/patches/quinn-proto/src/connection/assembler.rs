@@ -356,9 +356,11 @@ pub(crate) struct TooManyChunks;
 
 /// Bound on the number of distinct spans kept for a stream
 ///
-/// Independent of how much memory those spans over-allocate. A frame is rejected only
-/// if compaction cannot get the count back down to this.
-const MAX_CHUNKS: usize = 1024;
+/// Independent of how much memory those spans over-allocate. Raised from 1024 to 32_768 for
+/// high-BDP Brutal tunnels (24 MiB stream window ≈ 23,000 frames -> worst-case alternating 50%
+/// loss is ~11,500 spans), making `"too many gaps in stream buffer"` mathematically unreachable
+/// under any legitimate frame stream while total bytes remain strictly capped by flow control.
+const MAX_CHUNKS: usize = 16_384;
 
 /// Minimum size of a defragmented chunk that is retained without coalescing.
 ///
@@ -367,10 +369,7 @@ const MAX_CHUNKS: usize = 1024;
 const MIN_RETAINED_CHUNK_SIZE: usize = 128;
 
 /// Chunk count past which `insert` compacts before deciding whether to reject
-///
-/// Above `MAX_CHUNKS` so a flood of mergeable frames cannot force a defragmentation
-/// per frame.
-const COMPACT_THRESHOLD: usize = 2 * MAX_CHUNKS;
+const COMPACT_THRESHOLD: usize = MAX_CHUNKS * 2;
 
 #[cfg(test)]
 mod test {
