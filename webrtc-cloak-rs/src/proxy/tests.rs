@@ -5269,8 +5269,8 @@ fn test_sla_transpacific_160ms_20pct_loss_bbr_cubic_tcp_and_interactive_udp() {
         bbr_mbps
     );
     assert!(
-        cubic_mbps >= 20.0,
-        "SLA FAIL: Cubic H3 UDP throughput {:.2} Mbps < 20 Mbps over 160ms+18% loss",
+        cubic_mbps >= 24.0,
+        "SLA FAIL: Cubic H3 UDP throughput {:.2} Mbps < 24 Mbps over 160ms+18% loss",
         cubic_mbps
     );
     assert!(

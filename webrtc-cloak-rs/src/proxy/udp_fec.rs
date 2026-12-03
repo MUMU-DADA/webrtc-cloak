@@ -50,9 +50,9 @@ const STRIPE_COUNT: usize = 2;
 
 /// 高速流式大包（低丢包 `> 160 pps`）尾块微聚合窗口（`0.75ms`）：数据分片仍 0ms 直发，仅避免 `k=1` 过早封口发冗余校验包。
 const BULK_TAIL_HOLD: Duration = Duration::from_micros(750);
-/// 高丢包满档（`active_m >= FULL_BLOCK_M`）下的高速流尾块微聚合上限（`0.25ms`）：
-/// 既消除 `> 480 pps` 满载大流 `k=1` 校验放大，又将奇偶恢复尾延迟抖动压低至 `0.25ms` 内。
-const HIGH_LOSS_BULK_TAIL_HOLD: Duration = Duration::from_micros(250);
+/// 高丢包满档（`active_m >= FULL_BLOCK_M`）下的高速流尾块微聚合上限（`0.30ms`）：
+/// 既消除 `> 240 pps` 满载大流 `k=1` 校验放大，又将奇偶恢复尾延迟抖动压低至 `0.30ms` 内。
+const HIGH_LOSS_BULK_TAIL_HOLD: Duration = Duration::from_micros(300);
 
 /// 发送端 `BytesMut` Slab 分块大小（每次分配 64 KiB，摊薄 55+ 个数据报至 1 次分配）。
 const FEC_TX_SLAB_BYTES: usize = 64 * 1024;
@@ -80,9 +80,9 @@ const STREAM_MIRROR_PKTS_PER_100MS: u32 = 32;
 /// 交互式/低速率即时刷出阈值（16 包 / 100ms = 160 pps，覆盖 DNS、游戏小包、探测与 QUIC 握手）。
 const INTERACTIVE_IMMEDIATE_PKTS_PER_100MS: u32 = 16;
 
-/// 高丢包满档（`active_m >= FULL_BLOCK_M`）下保持 `0.0ms` 即发校验的速率上限（`48 包 / 100ms` ≈ `~5.2 Mbps`），
-/// 确保端到端 `Cubic` `HyStart++` 慢启动初期（`cwnd = 10 -> 20 -> 40`）零恢复延迟尖峰且不放大后续突发流。
-const HIGH_LOSS_IMMEDIATE_PKTS_PER_100MS: u32 = 48;
+/// 高丢包满档（`active_m >= FULL_BLOCK_M`）下保持 `0.0ms` 即发校验的速率上限（`24 包 / 100ms` ≈ `~2.6 Mbps`），
+/// 覆盖交互式探测与端到端 `Cubic` 慢启动首轮突发（`cwnd = 10 -> 20`），同时避免大流 `6x` 校验放大。
+const HIGH_LOSS_IMMEDIATE_PKTS_PER_100MS: u32 = 24;
 
 /// 编译期生成的 $GF(2^8)$（本原多项式 `0x11d`: $x^8 + x^4 + x^3 + x^2 + 1$）逆元表、标量乘法表与
 /// 4-bit Split-Nibble SIMD 查表（`lo`/`hi` 各 16B，精准匹配 NEON `vqtbl1q_u8` 与 SSSE3 `_mm_shuffle_epi8`）。
@@ -501,6 +501,8 @@ pub struct UdpFecSender {
     last_obs_sent: u64,
     last_obs_lost: u64,
     clean_windows: u8,
+    last_window_at: Option<Instant>,
+    high_loss_hold_until: Option<Instant>,
     last_batch_had_interactive: bool,
     tail_hold_deadline: Option<Instant>,
 }
@@ -525,6 +527,8 @@ impl UdpFecSender {
             last_obs_sent: 0,
             last_obs_lost: 0,
             clean_windows: 0,
+            last_window_at: None,
+            high_loss_hold_until: None,
             last_batch_had_interactive: false,
             tail_hold_deadline: None,
         }
@@ -534,38 +538,62 @@ impl UdpFecSender {
         self.sessions.remove(&session_id);
     }
 
-    /// 根据内层 QUIC 真实路径丢包统计动态调整 `(active_k, active_m)`：
-    /// - 冷启动前 96 包及 `>=3.5%` 丢包保持满档 `(K=5, M=8)`，零弱化跨洋高丢包与突发尾丢恢复；
-    /// - 连续两个 64 包窗口零丢包后平滑降至 `(K=8, M=1)`（仅 12.5% 冗余），一旦出现任意新丢包立即上跳。
-    pub fn observe_path_stats(&mut self, sent_pkts: u64, lost_pkts: u64) {
+    /// 根据内层 QUIC 真实路径丢包统计与 RTT 动态调整 `(active_k, active_m)`：
+    /// - 冷启动前 96 包及高丢包冷却期（`max(8 * rtt, 2s)`）内保持满档 `(K=5, M=8)`；
+    /// - 窗口结算必须同时满足 `d_sent >= 64` 且经过至少 `clamp(2 * rtt, 20ms, 800ms)`，彻底消除高 BDP
+    ///   长肥管道在 1 个 RTT 内因在途包 ACK 尚未返回（`d_lost == 0`）而误判零丢包降档的缺陷；
+    /// - 一旦观测到新丢包立即无延迟上跳。
+    pub fn observe_path_stats(
+        &mut self,
+        sent_pkts: u64,
+        lost_pkts: u64,
+        rtt: Duration,
+        now: Instant,
+    ) {
         if sent_pkts < self.last_obs_sent {
             self.active_k = FULL_BLOCK_K;
             self.active_m = FULL_BLOCK_M;
             self.last_obs_sent = sent_pkts;
             self.last_obs_lost = lost_pkts;
             self.clean_windows = 0;
+            self.last_window_at = Some(now);
+            self.high_loss_hold_until = None;
             return;
         }
-        // 丢包立即反应（无需等待窗口满 64 包）
+        let window_start = *self.last_window_at.get_or_insert(now);
+        let hold_dur = rtt
+            .saturating_mul(8)
+            .clamp(Duration::from_secs(2), Duration::from_secs(10));
+
+        // 丢包立即反应（无需等待窗口期满）
         if lost_pkts > self.last_obs_lost {
             let new_lost = lost_pkts - self.last_obs_lost;
             let new_sent = sent_pkts.saturating_sub(self.last_obs_sent).max(1);
             self.clean_windows = 0;
-            if sent_pkts < 96 || new_lost >= 3 || (new_lost * 1000) / new_sent >= 35 {
+            if sent_pkts < 96 || new_lost >= 2 || (new_lost * 1000) / new_sent >= 20 {
                 self.active_k = FULL_BLOCK_K;
                 self.active_m = FULL_BLOCK_M;
+                self.high_loss_hold_until = Some(now + hold_dur);
             } else if self.active_m < 3 {
                 self.active_k = 6;
                 self.active_m = 3;
             }
         }
-        if sent_pkts.saturating_sub(self.last_obs_sent) < 64 {
+
+        let min_window_dur = rtt
+            .saturating_mul(2)
+            .clamp(Duration::from_millis(20), Duration::from_millis(800));
+        if sent_pkts.saturating_sub(self.last_obs_sent) < 64
+            || now.saturating_duration_since(window_start) < min_window_dur
+        {
             return;
         }
+
         let d_sent = sent_pkts - self.last_obs_sent;
         let d_lost = lost_pkts.saturating_sub(self.last_obs_lost);
         self.last_obs_sent = sent_pkts;
         self.last_obs_lost = lost_pkts;
+        self.last_window_at = Some(now);
 
         if sent_pkts < 96 {
             self.active_k = FULL_BLOCK_K;
@@ -573,6 +601,12 @@ impl UdpFecSender {
             return;
         }
         if d_lost == 0 {
+            if self.high_loss_hold_until.is_some_and(|dl| now < dl) {
+                self.active_k = FULL_BLOCK_K;
+                self.active_m = FULL_BLOCK_M;
+                return;
+            }
+            self.high_loss_hold_until = None;
             self.clean_windows = self.clean_windows.saturating_add(1);
             if self.clean_windows >= 2 {
                 self.active_k = 8;
@@ -584,9 +618,10 @@ impl UdpFecSender {
         } else {
             self.clean_windows = 0;
             let loss_permille = (d_lost * 1000) / d_sent;
-            if loss_permille >= 35 || d_lost >= 3 {
+            if loss_permille >= 20 || d_lost >= 2 {
                 self.active_k = FULL_BLOCK_K;
                 self.active_m = FULL_BLOCK_M;
+                self.high_loss_hold_until = Some(now + hold_dur);
             } else {
                 self.active_k = 6;
                 self.active_m = 3;
@@ -1669,25 +1704,62 @@ mod tests {
 
     #[test]
     fn test_fec_adaptive_km_clean_to_loss_escalation() {
+        let t0 = Instant::now();
+        // 1) 高 BDP 跨洋路径（160ms RTT）：1 RTT 内突发 256 包且 ACK 尚未返回（lost=0）时严禁误降档
+        let mut tx_wan = UdpFecSender::new();
+        tx_wan.observe_path_stats(64, 0, Duration::from_millis(160), t0);
+        tx_wan.observe_path_stats(
+            128,
+            0,
+            Duration::from_millis(160),
+            t0 + Duration::from_millis(2),
+        );
+        tx_wan.observe_path_stats(
+            256,
+            0,
+            Duration::from_millis(160),
+            t0 + Duration::from_millis(5),
+        );
+        assert_eq!(
+            (tx_wan.active_k, tx_wan.active_m),
+            (5, 8),
+            "high-BDP in-flight burst before 2*RTT must never falsely downgrade FEC"
+        );
+
+        // 2) 低时延洁净链路（1ms RTT，20ms 最小结算窗）：冷启动后连续两个零丢包窗口平滑降至 (8, 1)
         let mut tx = UdpFecSender::new();
         assert_eq!((tx.active_k, tx.active_m), (5, 8));
-        // 冷启动前 96 包保持满档 (5, 8)
-        tx.observe_path_stats(64, 0);
+        let lan_rtt = Duration::from_millis(1);
+        tx.observe_path_stats(0, 0, lan_rtt, t0);
+        tx.observe_path_stats(64, 0, lan_rtt, t0 + Duration::from_millis(25));
         assert_eq!((tx.active_k, tx.active_m), (5, 8));
-        // 连续两个零丢包窗口降档至 (8, 1)
-        tx.observe_path_stats(128, 0);
+        tx.observe_path_stats(128, 0, lan_rtt, t0 + Duration::from_millis(50));
         assert_eq!((tx.active_k, tx.active_m), (6, 3));
-        tx.observe_path_stats(192, 0);
+        tx.observe_path_stats(192, 0, lan_rtt, t0 + Duration::from_millis(75));
         assert_eq!((tx.active_k, tx.active_m), (8, 1));
-        // 一旦出现 3 包突发丢包立即回跳满档 (5, 8)
-        tx.observe_path_stats(200, 3);
+
+        // 3) 一旦出现 3 包突发丢包立即回跳满档 (5, 8)，且在 2s 冷却期内保持锁定不被短时零丢包误降
+        let loss_at = t0 + Duration::from_millis(80);
+        tx.observe_path_stats(200, 3, lan_rtt, loss_at);
+        assert_eq!((tx.active_k, tx.active_m), (5, 8));
+        tx.observe_path_stats(280, 3, lan_rtt, loss_at + Duration::from_millis(500));
+        assert_eq!(
+            (tx.active_k, tx.active_m),
+            (5, 8),
+            "high-loss cooldown hold must lock (5, 8) for >= 2s"
+        );
+        // 超过 2s 持续零丢包冷却期后才允许重新试探降档至 (6, 3)
+        tx.observe_path_stats(360, 3, lan_rtt, loss_at + Duration::from_millis(2500));
+        assert_eq!((tx.active_k, tx.active_m), (6, 3));
+        // 再次触发丢包回到满档 (5, 8) 测试高丢包爬坡直刷
+        tx.observe_path_stats(370, 6, lan_rtt, loss_at + Duration::from_millis(2510));
         assert_eq!((tx.active_k, tx.active_m), (5, 8));
 
-        // 高丢包满档 (5, 8) 下，前 48 包（Cubic HyStart++ 慢启动初期）在 WouldBlock 时仍保持 0.0ms 即刷
+        // 高丢包满档 (5, 8) 下，前 24 包（交互与 Cubic 慢启动初期）在 WouldBlock 时仍保持 0.0ms 即刷
         let now = Instant::now();
         let dst = TargetAddr::V4(Ipv4Addr::new(1, 1, 1, 1), 443);
         let mut out = Vec::new();
-        for _ in 0..48 {
+        for _ in 0..24 {
             out.clear();
             tx.push_udp_packet(42, &dst, &[0xABu8; 256], 1058, now, &mut out);
             tx.finish_batch_on_would_block(now, &mut out);

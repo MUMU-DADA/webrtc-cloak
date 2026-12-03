@@ -3074,7 +3074,7 @@ impl ProxyClientEngine {
             if q.udp_fec_cap {
                 let ps = q.conn.stats().path;
                 q.fec_tx
-                    .observe_path_stats(ps.sent_packets, ps.lost_packets);
+                    .observe_path_stats(ps.sent_packets, ps.lost_packets, ps.rtt, now);
                 self.scratch_fec_dgrams.clear();
                 q.fec_tx
                     .flush_expired_tails(now, &mut self.scratch_fec_dgrams);
