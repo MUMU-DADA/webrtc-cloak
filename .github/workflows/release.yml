@@ -25,6 +25,11 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: armv5te-unknown-linux-musleabi
+      - name: Tune kernel UDP socket buffers for high-BDP SLA tests
+        run: |
+          sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+          sudo sysctl -w net.core.rmem_default=4194304 net.core.wmem_default=4194304
+
       - name: Run full CI gate before release build
         working-directory: webrtc-cloak-rs
         run: |

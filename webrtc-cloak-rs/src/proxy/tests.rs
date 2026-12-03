@@ -4112,8 +4112,8 @@ fn test_proxy_udp_weak_network_matrix_loss_burst_reorder_and_h3_quic() {
             },
             socks_listen: Some(socks_addr),
             tcp_forwards: Vec::new(),
-            up_bps: 200_000_000,
-            down_bps: 350_000_000,
+            up_bps: 150_000_000,
+            down_bps: 240_000_000,
             proxy_mtu: None,
             high_bdp: true,
             hot_config_path: None,
@@ -4646,8 +4646,11 @@ fn test_proxy_harsh_midstream_cgnat_rebind_and_800ms_blackout_tcp_udp_survival()
 /// 3) 同链路并发 `SOCKS5 TCP` 吞吐（Mbps）；
 /// 4) 满载期间独立 UDP 小包会话的丢包率与 P50/P95 RTT（ms）；
 /// 5) 全程外层 SRTP 100% `<= 1200B` 伪装上限。
+static SLA_BENCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn test_sla_transpacific_160ms_20pct_loss_bbr_cubic_tcp_and_interactive_udp() {
+    let _sla_guard = SLA_BENCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use mio::net::UdpSocket as MioUdp;
     use mio::{Events, Interest, Poll, Token};
     use quinn_proto::congestion::{BbrConfig, CubicConfig};
@@ -4848,8 +4851,8 @@ fn test_sla_transpacific_160ms_20pct_loss_bbr_cubic_tcp_and_interactive_udp() {
             let next_due = heap
                 .peek()
                 .map(|Reverse((at, _, _, _, _))| at.saturating_duration_since(Instant::now()))
-                .unwrap_or(Duration::from_millis(5));
-            let _ = poll.poll(&mut events, Some(next_due.min(Duration::from_millis(5))));
+                .unwrap_or(Duration::from_millis(1));
+            let _ = poll.poll(&mut events, Some(next_due.min(Duration::from_millis(1))));
             let now = Instant::now();
             loop {
                 match ingress.recv_from(&mut rbuf) {
@@ -5226,6 +5229,8 @@ fn test_sla_transpacific_160ms_20pct_loss_bbr_cubic_tcp_and_interactive_udp() {
 
     let bbr_mbps = bench_h3_mbps(bbr_srv_addr, true, Duration::from_millis(2500));
     let (rtt_ok, p50_ms, p95_ms) = rtt_worker.join().unwrap();
+    // Wait >1 RTT (250ms) so BBR's SOCKS5 teardown and 160ms in-flight pipe fully drain before Cubic HyStart++.
+    thread::sleep(Duration::from_millis(250));
     let cubic_mbps = bench_h3_mbps(cubic_srv_addr, false, Duration::from_millis(2500));
     let max_wire = max_outer_pkt.load(Ordering::Relaxed);
 
@@ -5287,6 +5292,7 @@ fn test_sla_transpacific_160ms_20pct_loss_bbr_cubic_tcp_and_interactive_udp() {
 ///    `M=1` 帧尾关帧率落在真实视频范围（`1%..=65%`）、Dual-SSRC 四流分离（`>= 4` 个独立 SSRC）。
 #[test]
 fn test_sla_bidirectional_loss_dup_reorder_ipv6_min_mtu_1280_and_wire_dpi_audit() {
+    let _sla_guard = SLA_BENCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use mio::net::UdpSocket as MioUdp;
     use mio::{Events, Interest, Poll, Token};
     use quinn_proto::congestion::BbrConfig;
@@ -5518,8 +5524,8 @@ fn test_sla_bidirectional_loss_dup_reorder_ipv6_min_mtu_1280_and_wire_dpi_audit(
             let next_due = heap
                 .peek()
                 .map(|Reverse((at, _, _, _, _))| at.saturating_duration_since(Instant::now()))
-                .unwrap_or(Duration::from_millis(5));
-            let _ = poll.poll(&mut events, Some(next_due.min(Duration::from_millis(5))));
+                .unwrap_or(Duration::from_millis(1));
+            let _ = poll.poll(&mut events, Some(next_due.min(Duration::from_millis(1))));
             let now = Instant::now();
             loop {
                 match ingress.recv_from(&mut rbuf) {
@@ -5965,6 +5971,7 @@ fn test_sla_bidirectional_loss_dup_reorder_ipv6_min_mtu_1280_and_wire_dpi_audit(
 /// 叠加 48 轮高频 TCP/UDP 会话与拒连风暴（验证 `MAX_STREAMS` 零配额泄漏 + 多跳 0-RTT FEC 高吞吐）。
 #[test]
 fn test_sla_multihop_relay_cloak_and_22pct_loss_session_churn_no_leak() {
+    let _sla_guard = SLA_BENCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use mio::net::UdpSocket as MioUdp;
     use mio::{Events, Interest, Poll, Token};
     use quinn_proto::congestion::BbrConfig;
@@ -6144,8 +6151,8 @@ fn test_sla_multihop_relay_cloak_and_22pct_loss_session_churn_no_leak() {
             let next_due = heap
                 .peek()
                 .map(|Reverse((at, _, _, _, _))| at.saturating_duration_since(Instant::now()))
-                .unwrap_or(Duration::from_millis(5));
-            let _ = poll.poll(&mut events, Some(next_due.min(Duration::from_millis(5))));
+                .unwrap_or(Duration::from_millis(1));
+            let _ = poll.poll(&mut events, Some(next_due.min(Duration::from_millis(1))));
             let now = Instant::now();
             loop {
                 match ingress.recv_from(&mut rbuf) {
@@ -6355,8 +6362,8 @@ fn test_sla_multihop_relay_cloak_and_22pct_loss_session_churn_no_leak() {
             },
             socks_listen: Some(socks_addr),
             tcp_forwards: Vec::new(),
-            up_bps: 200_000_000,
-            down_bps: 380_000_000,
+            up_bps: 150_000_000,
+            down_bps: 240_000_000,
             proxy_mtu: None,
             high_bdp: true,
             hot_config_path: None,

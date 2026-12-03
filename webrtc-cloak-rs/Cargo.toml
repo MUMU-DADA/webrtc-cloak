@@ -38,6 +38,34 @@ ctrlc = { version = "3.4", features = ["termination"] }
 [dev-dependencies]
 serde_json = "1"
 
+[profile.test]
+opt-level = 2
+
+# Optimize hot-path AEAD / hash / QUIC state-machine crates in dev/test builds so high-BDP
+# SLA & FEC tests sustain 100+ Mbps on 2/4-vCPU CI runners without debug CPU starvation.
+[profile.dev.package.aes]
+opt-level = 2
+[profile.dev.package.aes-gcm]
+opt-level = 2
+[profile.dev.package.ghash]
+opt-level = 2
+[profile.dev.package.polyval]
+opt-level = 2
+[profile.dev.package.ctr]
+opt-level = 2
+[profile.dev.package.chacha20]
+opt-level = 2
+[profile.dev.package.chacha20poly1305]
+opt-level = 2
+[profile.dev.package.poly1305]
+opt-level = 2
+[profile.dev.package.blake2]
+opt-level = 2
+[profile.dev.package.quinn-proto]
+opt-level = 2
+[profile.dev.package.bytes]
+opt-level = 2
+
 [profile.release]
 # Keep the root crate at -O3 so monomorphized AEAD hot-path calls (aes-gcm/chacha20poly1305)
 # retain full SIMD/unrolling throughput, while optimizing all cold dependencies for size (-Os).
