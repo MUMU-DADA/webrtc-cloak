@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Pure%20Rust%20%7C%20Zero%20C%20Deps-orange.svg)](#从源码构建与目录结构)
-[![Protocol Spec](https://img.shields.io/badge/Protocol%20Spec-V4.0%20%7C%20v0.9.1-6366f1.svg)](./SPEC.md)
+[![Protocol Spec](https://img.shields.io/badge/Protocol%20Spec-V4.0%20%7C%20v0.9.2-6366f1.svg)](./SPEC.md)
 [![Interactive Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-0ea5e9.svg)](https://mumu-dada.github.io/webrtc-cloak/)
 [![Release](https://img.shields.io/github/v/release/MUMU-DADA/webrtc-cloak?color=10b981)](https://github.com/MUMU-DADA/webrtc-cloak/releases)
 
@@ -12,11 +12,11 @@
 
 > [!TIP]
 > - **在线交互式原理演示**：👉 **[https://mumu-dada.github.io/webrtc-cloak/](https://mumu-dada.github.io/webrtc-cloak/)**（对抗与自愈推演、字节级报文解剖、双 SSRC / PPPoE MTU 1488 模拟，亦可离线打开 [`webrtc-cloak-demo.html`](./webrtc-cloak-demo.html)）
-> - **协议规范文档（线格式 / 密钥派生 / 状态机 / 全模式与 SIMD）**：👉 **[`SPEC.md`](./SPEC.md)**（`V4.0 / v0.9.1`）
+> - **协议规范文档（线格式 / 密钥派生 / 状态机 / 全模式与 SIMD）**：👉 **[`SPEC.md`](./SPEC.md)**（`V4.0 / v0.9.2`）
 > - **全平台预编译下载（16 架构）**：👉 **[GitHub Releases](https://github.com/MUMU-DADA/webrtc-cloak/releases/latest)**（Linux 11 架构静态 musl、macOS ARM64/x86_64、Windows x86_64/ARM64/i686 与 `SHA256SUMS.txt`）
 
 > [!IMPORTANT]
-> **`v0.9.1` 升级与兼容说明**：**`v0.9.1` 全模式与 `v0.9.0`、`v0.8.0`、`v0.7.x` 保持 100% 线格式兼容**（定制 `patches/quinn-proto` 在 `1024B` `Initial` 首包超时后自动回退 `1200B`，客户端 STUN `0x0101` 兼容重写前后双密钥校验），支持逐台无损滚动升级；在完整保留 `v0.9.0` 声明式多通道单干线 MPLS 节点编排（`node` + `ctl`、`A2-Lite` PFS、`PlainMPLS`、`--proxy-high-bdp`）与全栈 Chromium BoringSSL / `libwebrtc` 伪装分布（包长、双 SSRC、`VIP+DRR` 与 `1.6ms` Brutal Pacer）不变的前提下，`v0.9.1` 进一步实现 `TrunkRelay` 零分配缓冲池（`TRUNK_PKT_POOL_CAP=512`）与零 `String` 克隆换标、`LocalExit` 64 槽跨批 `sendmmsg` 合并、跨线程 `eventfd` 原子唤醒去重、`FineTimer` 零等待快路径以及真实包间静默间隔（`last_video_pkt_wall_90k`）判定。相较 `v0.6.x`，升级至 `v0.7+` 需两端同步（DNAT / 端口转发场景传入一致的 `--stun-scope <TAG>`）。
+> **`v0.9.2` 升级与兼容说明**：**`v0.9.2` 全模式与 `v0.9.0`、`v0.8.0`、`v0.7.x` 保持 100% 线格式兼容**（定制 `patches/quinn-proto` 在 `1024B` `Initial` 首包超时后自动回退 `1200B`，客户端 STUN `0x0101` 兼容重写前后双密钥校验），支持逐台无损滚动升级；在完整保留 `v0.9.0` 声明式多通道单干线 MPLS 节点编排（`node` + `ctl`、`A2-Lite` PFS、`PlainMPLS`、`--proxy-high-bdp`）与全栈 Chromium BoringSSL / `libwebrtc` 伪装分布（包长、双 SSRC、`VIP+DRR` 与 `1.6ms` Brutal Pacer）不变的前提下，`v0.9.2` 进一步实现 `TrunkRelay` 零分配缓冲池（`TRUNK_PKT_POOL_CAP=512`）与零 `String` 克隆换标、`LocalExit` 64 槽跨批 `sendmmsg` 合并、跨线程 `eventfd` 原子唤醒去重、`FineTimer` 零等待快路径以及真实包间静默间隔（`last_video_pkt_wall_90k`）判定。相较 `v0.6.x`，升级至 `v0.7+` 需两端同步（DNAT / 端口转发场景传入一致的 `--stun-scope <TAG>`）。
 
 ---
 
@@ -88,14 +88,14 @@ flowchart LR
 
 ### 核心工程亮点
 
-- **单跨境干线 MPLS 节点编排、零分配批处理提速与全栈 `libwebrtc` 伪装硬化（`v0.9.0`–`v0.9.1`）**：
+- **单跨境干线 MPLS 节点编排、零分配批处理提速与全栈 `libwebrtc` 伪装硬化（`v0.9.0`–`v0.9.2`）**：
   - **统一声明式节点守护与单干线 MPLS 复用（`node` + `ctl`）**：通过单份 `node.conf` 统一编排 `Edge` / `Relay` 节点与多命名通道（`[channels.<id>]`），客户端 `LocalProxyFacade` 终身锚定本地端口实现 `0 RST` 秒级切流与回滚（`ctl status|switch|rollback|keygen`）；`TrunkIngressHub` 将多条独立业务电路收敛至**唯一一条外层 WebRTC 干线**，以 `0xFFFB` MPLS 标签执行 $O(1)$ 换标交换（支持 `TrunkRelay` 本机 `LocalExit`、正向 `TrunkExitForward`、反向 `TrunkExitReverse` 自动重并网），由端到端 **`A2-Lite`（P-256 ECDHE + HKDF-SHA256）** 提供越过中继的真前向安全 QUIC AEAD，并在纯海外段支持零加解密 **`PlainMPLS`**（配置解析层硬阻断任何涉及 `cn` 区域的明文干线）。
   - **全栈对标 Chromium BoringSSL / `libwebrtc` 红蓝对抗伪装硬化**：
     1. **着色 `passthrough` 零泄露与防重放放大**：传入 `--psk` 时自动启用首包 STUN 着色与 `PassthroughTxidFilter`（`8192` 槽 / `25s` TTL，跨端口重放 `+0` 出站套接字分配），并在回程实时将 `0x0101` STUN `XOR-MAPPED-ADDRESS` 重写为客户端真实外网地址（IPv4 `64B` ↔ IPv6 `76B`，彻底抹除中继隐藏内层 IP 泄露）。
     2. **`≤ 1200B` 视频包长天花板与 `1024B` QUIC Initial（`patches/quinn-proto`）**：定制 `quinn-proto` 将内层 `MIN_INITIAL_SIZE` 收敛至 `1024B`（PTO 重传自动回退 `1200B` 保障跨版本滚动兼容），配合默认 `1128B` 内层 MTU 与外层 SRTP `≤ 1200B` 视频流限幅，实测代理/干线数据流 `> 1200B` 报文占比严格 **`0.00%`**。
     3. **真实墙钟 90 kHz 视频时钟、精准 `P=1`/`M=1` 与空闲 Opus DTX**：视频 RTP 时间戳由真实墙钟推进（`800+ Mbps` 下与 `abs-send-time` 保持 `1.00×` 守恒），彻底移除 `PT=111` Opus 与编码视频分片上的 `0xB0` (`P=1`) 异常标志，将 `M=1` 严格对齐至 `180..1040B` 短帧尾包，并在常驻隧道静默期注入 `< 1 kbps` `PT=111` Opus DTX 舒适噪声帧与 `110..300ms` 活跃 TWCC 反馈。
     4. **BoringSSL DTLS 1.3 记录与零 ICMP `LaneHunt`**：补齐 `ClientHello` `psk_key_exchange_modes (0x002d)` 与 ChaCha 优先 TLS 1.2 兼容套件序，非握手 DTLS 1.3 记录（`70B Ack` / `22B Alert`）改用 BoringSSL 原生 `L=0` (`0x2B`) 无填充封装，8B 证书序列号 + ECDSA High-S/Low-S 等概随机化，落选 `LaneHunt` 探测口转入 `850ms` `old_path_drains` 静默吸收在途回包（公网 **`0` 条 `ICMP Port Unreachable`**）。
-  - **高 BDP 吞吐、零分配干线交换与边缘触发稳定性加固**：新增 `--proxy-high-bdp`（`6/64/96 MiB` 流/连接窗口 + `64 KiB` 预读分帧 + `16 MiB` 主套接字缓冲）、`180ms` 空闲后 Brutal 平滑爬坡、确定性无状态重置、No-op 内层 QUIC 8B 包号/代数校验标签及全栈 `EPOLLET` 背压与 MBB `flow_addr` 解耦保护；`v0.9.1` 进一步引入 `LocalExit` 64 槽跨批 `sendmmsg` 合并、跨线程 `eventfd` 原子唤醒去重、`FineTimer` 零等待快路径、`TrunkRelay` 零 `String` 克隆换标 + `512` 槽 `Vec<u8>` 缓冲池复用与 `PlainMPLS` 零拷贝切片收包，在不改变分毫线级伪装包长与 `1.6ms` 步进的前提下大幅压缩高并发系统调用与堆分配开销。
+  - **高 BDP 吞吐、零分配干线交换与边缘触发稳定性加固**：新增 `--proxy-high-bdp`（`6/64/96 MiB` 流/连接窗口 + `64 KiB` 预读分帧 + `16 MiB` 主套接字缓冲）、`180ms` 空闲后 Brutal 平滑爬坡、确定性无状态重置、No-op 内层 QUIC 8B 包号/代数校验标签及全栈 `EPOLLET` 背压与 MBB `flow_addr` 解耦保护；`v0.9.2` 进一步引入 `LocalExit` 64 槽跨批 `sendmmsg` 合并、跨线程 `eventfd` 原子唤醒去重、`FineTimer` 零等待快路径、`TrunkRelay` 零 `String` 克隆换标 + `512` 槽 `Vec<u8>` 缓冲池复用与 `PlainMPLS` 零拷贝切片收包，在不改变分毫线级伪装包长与 `1.6ms` 步进的前提下大幅压缩高并发系统调用与堆分配开销。
 - **零解密透传中继与全链路 `SIGHUP` 零断网热切换（`v0.8.0`）**：
   - **零解密透传中继（`relay --upstream-mode passthrough`）**：中继节点零加解密、零 PSK 依赖（`--psk` 可省略），以每客户端源端口独立固定出站 UDP 套接字执行 IPv6↔IPv4 双栈 `recvmmsg`/`sendmmsg` 批量转发；端到端 DTLS 1.3 + Dual-SSRC SRTP 与 `--lane-hunt` / 0ms MBB 直接贯穿客户端与最终出口，在 1 vCPU 中继节点上可将高负载 CPU 占比从双加密 `~75%` 降至 `~25%`（常驻内存 `~3 MB`）。
   - **`relay` 过渡期 `AB` 双模热切换（`--hot-config <PATH>` + `SIGHUP`）**：绝不关闭主监听端口，支持 `cloak ↔ passthrough ↔ bypass` 与上游地址/PSK 实时切换；切出时既有活跃会话在旧路径零丢包排空，新连接即时走新模式，旧会话归零后自动释放旧加密状态（另支持 `--passthrough-fallback` 双模共存）。
@@ -483,7 +483,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 │   ├── bandwidth-overhead.svg             # 4. 带宽损耗与外层流量放大折线图
 │   └── benchmark-performance.svg          # 5. 多平台加解密算力与全隧道环回跑分图
 ├── README.md                              # 项目说明、全模式指南、SIMD 矩阵与实测对比
-├── SPEC.md                                # V4.0 / v0.9.1 线格式、密码学、单干线 MPLS、伪装硬化与状态机规范
+├── SPEC.md                                # V4.0 / v0.9.2 线格式、密码学、单干线 MPLS、伪装硬化与状态机规范
 ├── webrtc-cloak-demo.html                 # 交互式协议原理演示页（离线 / GitHub Pages）
 ├── LICENSE                                # MIT 开源许可证
 └── webrtc-cloak-rs/                       # 纯 Rust 源码工程（零 C 外部库依赖 / 零 OpenSSL）
